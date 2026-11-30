@@ -1,0 +1,147 @@
+<!doctype html>
+<html lang="ru">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>RE Driver — логист</title>
+  <link rel="stylesheet" href="https://unpkg.com/leaflet@1.9.4/dist/leaflet.css" />
+  <link rel="stylesheet" href="style.css" />
+</head>
+<body>
+  <section id="login" class="login hidden">
+    <form id="loginForm" class="card">
+      <h1>RE Driver · логист</h1>
+      <label>Логин <input name="login" autocomplete="username" required /></label>
+      <label>Пароль <input name="password" type="password" autocomplete="current-password" required /></label>
+      <button type="submit">Войти</button>
+      <p id="loginError" class="error"></p>
+    </form>
+  </section>
+
+  <div id="main" class="hidden">
+    <header>
+      <strong>RE Driver · международные рейсы</strong>
+      <nav>
+        <button data-tab="live">Карта онлайн</button>
+        <button data-tab="points" class="active">Точки</button>
+        <button data-tab="trips">Рейсы</button>
+        <button data-tab="drivers">Водители</button>
+        <button data-tab="checkpoints">Чекпоинты</button>
+        <button data-tab="alerts">Уведомления <span id="alertBadge" class="badge hidden"></span></button>
+        <button data-tab="report">Отчёт «Нет данных»</button>
+        <button data-tab="settings">Настройки</button>
+      </nav>
+      <span class="user"><span id="whoami"></span> <button id="logout" class="link">Выйти</button></span>
+    </header>
+
+    <main>
+      <section id="tab-live" class="tab hidden">
+        <p class="hint">Положение машин по живому треку. Приложение отправляет его само, водитель ничего не нажимает. Клиенты эту карту не видят.
+          Нажмите на машину, чтобы увидеть её трек за выбранный период.</p>
+        <div class="toolbar">
+          <label>Трек за
+            <select id="trackPeriod">
+              <option value="6">6 часов</option>
+              <option value="24" selected>сутки</option>
+              <option value="72">3 дня</option>
+              <option value="240">10 дней</option>
+            </select>
+          </label>
+        </div>
+        <div class="split">
+          <table id="liveTable"></table>
+          <div id="liveMap" class="map"></div>
+        </div>
+      </section>
+
+      <section id="tab-settings" class="tab hidden">
+        <form id="settingsForm" class="card grid" style="max-width: 720px">
+          <label class="inline"><input type="checkbox" name="trackingEnabled" /> Живой трек для логиста включён</label>
+          <label>Интервал отправки, минут <input type="number" name="trackingIntervalMinutes" min="1" max="60" required /></label>
+          <label>Уведомлять «Нет связи с машиной» через, минут <input type="number" name="noSignalAlertMinutes" min="10" max="1440" required /></label>
+          <button type="submit">Сохранить</button>
+        </form>
+        <p class="hint">Новый интервал приложения водителей получат при следующей отправке. Чем меньше интервал, тем быстрее садится батарея телефона.
+          Точки для клиента по-прежнему формируются в 10:00 и 22:00 по Бишкеку и подтверждаются на вкладке «Точки».</p>
+      </section>
+
+      <section id="tab-points" class="tab">
+        <div class="toolbar">
+          <label>Срез
+            <select id="slotSelect"></select>
+          </label>
+          <label>Статус
+            <select id="statusSelect">
+              <option value="pending">Ожидает подтверждения</option>
+              <option value="confirmed">Подтверждено</option>
+              <option value="rejected">Отклонено</option>
+              <option value="">Все</option>
+            </select>
+          </label>
+          <button id="confirmSlot">Подтвердить все точки среза</button>
+        </div>
+        <div class="split">
+          <table id="pointsTable"></table>
+          <div id="map" class="map"></div>
+        </div>
+      </section>
+
+      <section id="tab-trips" class="tab hidden">
+        <details class="card">
+          <summary>Добавить рейс вручную (обычно рейсы приходят из 1С)</summary>
+          <form id="tripForm" class="grid">
+            <label>Номер <input name="number" required /></label>
+            <label>Маршрут <input name="route" value="Бишкек — Москва" required /></label>
+            <label>Дата выезда <input name="departureDate" type="date" /></label>
+            <label>Машина <input name="vehicle" /></label>
+            <label>Код 1С <input name="externalId" /></label>
+            <label>Накладные (через запятую) <input name="waybills" /></label>
+            <button type="submit">Сохранить</button>
+          </form>
+        </details>
+        <label class="inline"><input type="checkbox" id="activeOnly" checked /> только активные</label>
+        <table id="tripsTable"></table>
+        <div id="tripDetail"></div>
+      </section>
+
+      <section id="tab-drivers" class="tab hidden">
+        <details class="card">
+          <summary>Новый водитель-международник</summary>
+          <form id="driverForm" class="grid">
+            <label>ФИО <input name="fullName" required /></label>
+            <label>Телефон <input name="phone" required placeholder="+996 700 000 000" /></label>
+            <label>Пароль для входа <input name="password" required minlength="6" /></label>
+            <label>Код в 1С <input name="externalId" /></label>
+            <button type="submit">Создать</button>
+          </form>
+        </details>
+        <table id="driversTable"></table>
+      </section>
+
+      <section id="tab-checkpoints" class="tab hidden">
+        <p class="hint">Клиенту и в 1С уходит фраза чекпоинта. Точный адрес геокодера видит только логист.
+          «Дней до следующего» — плановое время пути, по нему клиенту показывается ожидаемая дата следующего пункта.</p>
+        <table id="checkpointsTable"></table>
+      </section>
+
+      <section id="tab-alerts" class="tab hidden">
+        <label class="inline"><input type="checkbox" id="alertsAll" /> показать закрытые</label>
+        <table id="alertsTable"></table>
+      </section>
+
+      <section id="tab-report" class="tab hidden">
+        <div class="toolbar">
+          <label>С <input type="date" id="repFrom" /></label>
+          <label>По <input type="date" id="repTo" /></label>
+          <button id="repRun">Показать</button>
+        </div>
+        <table id="reportTable"></table>
+      </section>
+    </main>
+  </div>
+
+  <div id="toast" class="toast hidden"></div>
+  <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
+  <script src="app.js"></script>
+</body>
+</html>

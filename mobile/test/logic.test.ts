@@ -49,3 +49,17 @@ describe('офлайн-очередь', () => {
     expect(await readQueue(store)).toEqual([]);
   });
 });
+
+import { pickTrackPoints } from '../src/trackFilter';
+
+describe('трек каждые 5 минут', () => {
+  const fix = (iso: string) => ({ timestamp: Date.parse(iso), coords: { accuracy: 10 } });
+  it('лишние точки от системы отбрасываются, остаётся не чаще одной за интервал', () => {
+    const fixes = ['10:00:00', '10:01:00', '10:04:40', '10:05:10', '10:09:50', '10:15:00'].map((t) => fix(`2026-11-30T${t}Z`));
+    const picked = pickTrackPoints(fixes, null, 5).map((f) => new Date(f.timestamp).toISOString().slice(11, 19));
+    expect(picked).toEqual(['10:00:00', '10:04:40', '10:09:50', '10:15:00']);
+  });
+  it('учитывается последняя уже отправленная точка', () => {
+    expect(pickTrackPoints([fix('2026-11-30T10:02:00Z')], '2026-11-30T10:00:00Z', 5)).toHaveLength(0);
+  });
+});

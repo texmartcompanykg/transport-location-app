@@ -54,6 +54,7 @@ export interface Trip {
 export interface Me {
   driver: { id: number; fullName: string; phone: string };
   trip: Trip | null;
+  tracking: { enabled: boolean; intervalMinutes: number };
   schedule: Schedule & { previousSlot: string; nextSlot: string };
   serverTime: string;
 }
@@ -68,4 +69,6 @@ export const api = {
     request('POST', '/api/driver/location-status', { permission, servicesEnabled }),
   sendPoints: (points: QueuedPoint[]) =>
     request<{ results: PointResult[]; tracking: boolean }>('POST', '/api/driver/points', { points }),
+  sendTrack: (points: QueuedPoint[]) =>
+    request<{ results: PointResult[]; tracking: boolean; intervalMinutes: number }>('POST', '/api/driver/track', { points }),
 };

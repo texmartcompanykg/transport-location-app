@@ -22,17 +22,49 @@
     <header>
       <strong>RE Driver · международные рейсы</strong>
       <nav>
+        <button data-tab="live">Карта онлайн</button>
         <button data-tab="points" class="active">Точки</button>
         <button data-tab="trips">Рейсы</button>
         <button data-tab="drivers">Водители</button>
         <button data-tab="checkpoints">Чекпоинты</button>
         <button data-tab="alerts">Уведомления <span id="alertBadge" class="badge hidden"></span></button>
         <button data-tab="report">Отчёт «Нет данных»</button>
+        <button data-tab="settings">Настройки</button>
       </nav>
       <span class="user"><span id="whoami"></span> <button id="logout" class="link">Выйти</button></span>
     </header>
 
     <main>
+      <section id="tab-live" class="tab hidden">
+        <p class="hint">Положение машин по живому треку. Приложение отправляет его само, водитель ничего не нажимает. Клиенты эту карту не видят.
+          Нажмите на машину, чтобы увидеть её трек за выбранный период.</p>
+        <div class="toolbar">
+          <label>Трек за
+            <select id="trackPeriod">
+              <option value="6">6 часов</option>
+              <option value="24" selected>сутки</option>
+              <option value="72">3 дня</option>
+              <option value="240">10 дней</option>
+            </select>
+          </label>
+        </div>
+        <div class="split">
+          <table id="liveTable"></table>
+          <div id="liveMap" class="map"></div>
+        </div>
+      </section>
+
+      <section id="tab-settings" class="tab hidden">
+        <form id="settingsForm" class="card grid" style="max-width: 720px">
+          <label class="inline"><input type="checkbox" name="trackingEnabled" /> Живой трек для логиста включён</label>
+          <label>Интервал отправки, минут <input type="number" name="trackingIntervalMinutes" min="1" max="60" required /></label>
+          <label>Уведомлять «Нет связи с машиной» через, минут <input type="number" name="noSignalAlertMinutes" min="10" max="1440" required /></label>
+          <button type="submit">Сохранить</button>
+        </form>
+        <p class="hint">Новый интервал приложения водителей получат при следующей отправке. Чем меньше интервал, тем быстрее садится батарея телефона.
+          Точки для клиента по-прежнему формируются в 10:00 и 22:00 по Бишкеку и подтверждаются на вкладке «Точки».</p>
+      </section>
+
       <section id="tab-points" class="tab">
         <div class="toolbar">
           <label>Срез

@@ -34,6 +34,7 @@ export class Scheduler {
       const now = this.svc.now();
       await this.wakeDrivers(now);
       this.markNoData(now);
+      this.markNoSignal(now);
       if (this.svc.cfg.autoConfirmOnNextSlot) this.autoConfirm(now);
       await this.retryGeocoding();
       await flushOutbox(this.svc.db, this.sender, now);
@@ -94,6 +95,21 @@ export class Scheduler {
     }
   }
 
+  /** «Нет связи с машиной»: живой трек не приходит дольше заданного (настройка в админ-панели) */
+  markNoSignal(now: Date) {
+    const st = this.svc.getSettings();
+    if (!st.trackingEnabled) return;
+    const cutoff = new Date(now.getTime() - st.noSignalAlertMinutes * MIN).toISOString();
+    this.svc.db
+      .prepare(`INSERT INTO alerts (type, trip_id, driver_id, details, created_at)
+                SELECT 'no_signal', t.id, t.driver_id, 'Местоположение не приходит больше ' || ? || ' мин', ?
+                FROM trips t
+                WHERE t.status IN ('planned','in_transit') AND t.driver_id IS NOT NULL AND t.driver_assigned_at < ?
+                AND COALESCE((SELECT MAX(recorded_at) FROM track_points tp WHERE tp.trip_id = t.id), t.driver_assigned_at) < ?
+                AND NOT EXISTS (SELECT 1 FROM alerts a WHERE a.type = 'no_signal' AND a.trip_id = t.id AND a.resolved_at IS NULL)`)
+      .run(st.noSignalAlertMinutes, now.toISOString(), cutoff, cutoff);
+  }
+
   /** Автоподтверждение точек, которые логист не подтвердил до следующего среза (выключено по умолчанию) */
   autoConfirm(now: Date) {
     const current = previousSlot(now, this.svc.cfg.slotHoursBishkek).toISOString();
@@ -116,6 +132,7 @@ export class Scheduler {
     this.setState('retention', today);
     const cutoff = new Date(now.getTime() - this.svc.cfg.retentionDaysAfterClose * 86400_000).toISOString();
     const db = this.svc.db;
+    db.prepare('DELETE FROM track_points WHERE trip_id IN (SELECT id FROM trips WHERE closed_at IS NOT NULL AND closed_at < ?)').run(cutoff);
     db.prepare('DELETE FROM location_points WHERE trip_id IN (SELECT id FROM trips WHERE closed_at IS NOT NULL AND closed_at < ?)').run(cutoff);
     db.prepare('DELETE FROM alerts WHERE trip_id IN (SELECT id FROM trips WHERE closed_at IS NOT NULL AND closed_at < ?)').run(cutoff);
     db.prepare('DELETE FROM outbox WHERE sent_at IS NOT NULL AND sent_at < ?').run(cutoff);

@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react';
 import { AppState, Linking, Pressable, RefreshControl, ScrollView, Text, View } from 'react-native';
 import { getLocationHealth, pendingCount, readState, runCycle, type LocalState, type LocationHealth } from '../capture';
 import { formatBishkek, nextSlot } from '../slots';
+import { isTrackingRunning, pendingTrackCount, readTrackState } from '../tracking';
 import { colors, s } from '../theme';
 
 export function TripScreen({ driverName, onLogout, onFixPermission }: { driverName: string; onLogout: () => void; onFixPermission: () => void }) {
@@ -9,6 +10,7 @@ export function TripScreen({ driverName, onLogout, onFixPermission }: { driverNa
   const [health, setHealth] = useState<LocationHealth | null>(null);
   const [queued, setQueued] = useState(0);
   const [refreshing, setRefreshing] = useState(false);
+  const [track, setTrack] = useState<{ running: boolean; lastSentAt: string | null; queued: number } | null>(null);
 
   const refresh = useCallback(async () => {
     setRefreshing(true);
@@ -19,6 +21,8 @@ export function TripScreen({ driverName, onLogout, onFixPermission }: { driverNa
     }
     setHealth(await getLocationHealth());
     setQueued(await pendingCount());
+    const ts = await readTrackState();
+    setTrack({ running: await isTrackingRunning(), lastSentAt: ts.lastSentAt, queued: await pendingTrackCount() });
     setRefreshing(false);
   }, []);
 
@@ -71,8 +75,14 @@ export function TripScreen({ driverName, onLogout, onFixPermission }: { driverNa
       {trip && (
         <View style={s.card}>
           <Text style={[s.text, { fontWeight: '600' }]}>Передача местоположения</Text>
-          <Row label="Следующая отправка" value={state ? formatBishkek(nextSlot(new Date(), state.schedule)) + ' (Бишкек)' : '—'} />
-          <Row label="Последняя отправка" value={state?.lastSentAt ? formatBishkek(new Date(state.lastSentAt)) : '—'} />
+          <Row
+            label="Логисту"
+            value={state?.tracking.enabled ? (track?.running ? `каждые ${state.tracking.intervalMinutes} мин` : 'не запущено') : 'выключено'}
+          />
+          {state?.tracking.enabled && <Row label="Отправлено логисту" value={track?.lastSentAt ? formatBishkek(new Date(track.lastSentAt)) : '—'} />}
+          {!!track?.queued && <Text style={[s.muted, { color: colors.warn }]}>Точек трека ждут связи: {track.queued}</Text>}
+          <Row label="Точка для клиента" value={state ? formatBishkek(nextSlot(new Date(), state.schedule)) + ' (Бишкек)' : '—'} />
+          <Row label="Отправлена клиенту" value={state?.lastSentAt ? formatBishkek(new Date(state.lastSentAt)) : '—'} />
           {queued > 0 && <Text style={[s.muted, { color: colors.warn }]}>Ждут связи: {queued}. Уйдут автоматически с исходным временем.</Text>}
           {state?.lastError && <Text style={[s.muted, { color: colors.warn }]}>{state.lastError}</Text>}
           <Text style={s.muted}>Держите приложение установленным и не закрывайте его принудительно. Отправка идёт сама, ничего нажимать не нужно.</Text>

@@ -6,6 +6,7 @@ import { Platform } from 'react-native';
 import { api, ApiError, getToken, type Me, type Trip } from './api';
 import { enqueuePoint, flushQueue, readQueue } from './queue';
 import { DEFAULT_SCHEDULE, dueSlot, type Schedule } from './slots';
+import { flushTrack, startTracking, stopTracking } from './tracking';
 
 /**
  * Один «цикл» работы в фоне. Его запускают: периодическая фоновая задача (раз в ~15 минут),
@@ -24,6 +25,7 @@ export type LocationHealth = { permission: 'always' | 'when_in_use' | 'denied' |
 
 export interface LocalState {
   trip: Trip | null;
+  tracking: { enabled: boolean; intervalMinutes: number };
   schedule: Schedule;
   lastCapturedSlot: string | null;
   lastSentAt: string | null;
@@ -31,7 +33,7 @@ export interface LocalState {
   lastError: string | null;
 }
 
-const EMPTY: LocalState = { trip: null, schedule: DEFAULT_SCHEDULE, lastCapturedSlot: null, lastSentAt: null, lastReportedHealth: null, lastError: null };
+const EMPTY: LocalState = { trip: null, tracking: { enabled: true, intervalMinutes: 5 }, schedule: DEFAULT_SCHEDULE, lastCapturedSlot: null, lastSentAt: null, lastReportedHealth: null, lastError: null };
 
 export async function readState(): Promise<LocalState> {
   try {
@@ -66,6 +68,7 @@ export async function getLocationHealth(): Promise<LocationHealth> {
 export async function applyMe(me: Me): Promise<LocalState> {
   return patchState({
     trip: me.trip,
+    tracking: me.tracking ?? EMPTY.tracking,
     schedule: { slotHoursBishkek: me.schedule.slotHoursBishkek, windowMinutes: me.schedule.windowMinutes },
   });
 }
@@ -100,6 +103,16 @@ async function doCycle(_reason: string): Promise<LocalState> {
     }
   }
 
+  // Живой трек: включён, пока есть рейс и разрешение «Всегда»
+  const trackOk = !!state.trip && state.tracking.enabled && health.permission === 'always' && health.servicesEnabled;
+  try {
+    if (trackOk) await startTracking(state.trip!.id, state.tracking.intervalMinutes);
+    else if (!state.trip || !state.tracking.enabled) await stopTracking();
+  } catch {
+    /* из фона Android может не дать запустить сервис — запустится при открытии приложения */
+  }
+  await flushTrack().catch(() => {});
+
   const slot = state.trip ? dueSlot(new Date(), state.lastCapturedSlot, state.schedule) : null;
   if (slot && state.trip && health.servicesEnabled && health.permission !== 'denied' && health.permission !== 'unknown') {
     try {
@@ -122,7 +135,10 @@ async function doCycle(_reason: string): Promise<LocalState> {
 
   const res = await flushQueue(AsyncStorage, api.sendPoints);
   if (res.sent > 0) state = await patchState({ lastSentAt: new Date().toISOString() });
-  if (res.tracking === false) state = await patchState({ trip: null });
+  if (res.tracking === false) {
+    state = await patchState({ trip: null });
+    await stopTracking().catch(() => {});
+  }
   return state;
 }
 

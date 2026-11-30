@@ -66,6 +66,10 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
       return {
         driver: publicDriver(svc.getDriver(req.driverId!)),
         trip: trip && { id: trip.id, number: trip.number, route: trip.route, departureDate: trip.departure_date, vehicle: trip.vehicle, status: trip.status },
+        tracking: (() => {
+          const st = svc.getSettings();
+          return { enabled: st.trackingEnabled, intervalMinutes: st.trackingIntervalMinutes };
+        })(),
         schedule: {
           slotHoursBishkek: svc.cfg.slotHoursBishkek,
           windowMinutes: svc.cfg.noDataAfterMinutes,
@@ -74,6 +78,25 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
         },
         serverTime: now.toISOString(),
       };
+    });
+
+    /** Живой трек: приложение отправляет автоматически раз в N минут, пачкой из офлайн-очереди */
+    r.post('/api/driver/track', async (req) => {
+      const point = z.object({
+        clientUuid: z.string().min(8).max(64),
+        tripId: z.number().int().positive().optional(),
+        lat: z.number().min(-90).max(90),
+        lon: z.number().min(-180).max(180),
+        accuracy: z.number().nonnegative().nullable().optional(),
+        speed: z.number().nonnegative().nullable().optional(),
+        recordedAt: z.string().datetime({ offset: true }),
+        battery: z.number().int().min(0).max(100).nullable().optional(),
+      });
+      const body = z.object({ points: z.array(point).min(1).max(500) }).parse(req.body);
+      const { results, slotPointIds } = svc.ingestTrack(req.driverId!, body.points);
+      for (const id of slotPointIds) void svc.geocodePoint(id).catch((e) => app.log.warn(e));
+      const st = svc.getSettings();
+      return { results, tracking: !!svc.activeTripForDriver(req.driverId!) && st.trackingEnabled, intervalMinutes: st.trackingIntervalMinutes };
     });
 
     r.post('/api/driver/push-token', async (req) => {
@@ -214,6 +237,24 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
       if (b.id) svc.db.prepare('UPDATE checkpoints SET route_code=?, seq=?, code=?, phrase=?, kind=?, country=?, zones=?, days_to_next=?, active=? WHERE id=?').run(...args, b.id);
       else svc.db.prepare('INSERT INTO checkpoints (route_code, seq, code, phrase, kind, country, zones, days_to_next, active) VALUES (?,?,?,?,?,?,?,?,?)').run(...args);
       return listCheckpoints(svc.db, b.routeCode);
+    });
+
+    // Живой трек и настройки
+    r.get('/api/admin/live', async () => svc.liveTrips());
+    r.get('/api/admin/trips/:id/track', async (req) => {
+      const q = z.object({ from: z.string().optional(), to: z.string().optional() }).parse(req.query);
+      return svc.tripTrack(id(req), q.from, q.to);
+    });
+    r.get('/api/admin/settings', async () => svc.getSettings());
+    r.put('/api/admin/settings', async (req) => {
+      const b = z
+        .object({
+          trackingEnabled: z.boolean().optional(),
+          trackingIntervalMinutes: z.number().int().min(1).max(60).optional(),
+          noSignalAlertMinutes: z.number().int().min(10).max(24 * 60).optional(),
+        })
+        .parse(req.body);
+      return svc.updateSettings(b);
     });
 
     // Уведомления и отчёты

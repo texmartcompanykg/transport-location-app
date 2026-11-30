@@ -79,8 +79,9 @@ document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click
 function showTab(name) {
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.tab').forEach((s) => s.classList.toggle('hidden', s.id !== `tab-${name}`));
-  ({ points: loadPoints, trips: loadTrips, drivers: loadDrivers, checkpoints: loadCheckpoints, alerts: loadAlerts, report: () => {} })[name]?.();
+  ({ live: loadLive, settings: loadSettings, points: loadPoints, trips: loadTrips, drivers: loadDrivers, checkpoints: loadCheckpoints, alerts: loadAlerts, report: () => {} })[name]?.();
   if (name === 'points' && map) setTimeout(() => map.invalidateSize(), 0);
+  if (name === 'live' && liveMap) setTimeout(() => liveMap.invalidateSize(), 0);
 }
 
 // ---------- точки ----------
@@ -193,6 +194,83 @@ function focusPoint(p) {
   markers.find((m) => m.pointId === p.id)?.openPopup();
 }
 
+// ---------- карта онлайн ----------
+let liveMap, liveLayer, trackLayer, liveTripId = null, liveInterval = 5;
+function ago(iso) {
+  if (!iso) return 'нет данных';
+  const min = Math.round((Date.now() - new Date(iso).getTime()) / 60000);
+  if (min < 1) return 'только что';
+  if (min < 60) return `${min} мин назад`;
+  if (min < 48 * 60) return `${Math.floor(min / 60)} ч ${min % 60} мин назад`;
+  return `${Math.floor(min / 1440)} дн назад`;
+}
+const loadLive = guard(async () => {
+  if (!liveMap && window.L) {
+    liveMap = L.map('liveMap').setView([46, 62], 4);
+    L.tileLayer('https://{s}.tile.openstreetmap.org/{z}/{x}/{y}.png', { maxZoom: 18, attribution: '© OpenStreetMap' }).addTo(liveMap);
+    liveLayer = L.layerGroup().addTo(liveMap);
+    trackLayer = L.layerGroup().addTo(liveMap);
+  }
+  const [trips, settings] = await Promise.all([api('GET', '/api/admin/live'), api('GET', '/api/admin/settings')]);
+  liveInterval = settings.trackingIntervalMinutes;
+  liveLayer?.clearLayers();
+  const staleMin = (t) => (t.recorded_at ? (Date.now() - new Date(t.recorded_at).getTime()) / 60000 : Infinity);
+  const color = (t) => (staleMin(t) <= liveInterval * 3 ? '#157f3b' : staleMin(t) <= settings.noSignalAlertMinutes ? '#b45309' : '#c8102e');
+  const withPos = trips.filter((t) => t.lat != null);
+  for (const t of liveMap ? withPos : []) {
+    L.circleMarker([t.lat, t.lon], { radius: 9, color: color(t), fillOpacity: 0.8 })
+      .bindTooltip(`${t.number} · ${ago(t.recorded_at)}`)
+      .on('click', () => showTrack(t))
+      .addTo(liveLayer);
+  }
+  if (liveMap && withPos.length && liveTripId === null) liveMap.fitBounds(L.latLngBounds(withPos.map((t) => [t.lat, t.lon])).pad(0.3), { maxZoom: 8 });
+  $('#liveTable').replaceChildren(
+    h('thead', {}, h('tr', {}, ...['Рейс', 'Водитель', 'Последнее местоположение', ''].map((x) => h('th', {}, x)))),
+    h('tbody', {}, trips.length ? trips.map((t) => h('tr', { 'data-trip': t.trip_id, class: liveTripId === t.trip_id ? 'selected' : '' },
+      h('td', {}, h('b', {}, t.number), h('div', { class: 'muted' }, t.route), h('div', { class: 'muted' }, t.vehicle || '')),
+      h('td', {}, t.driver_name, h('div', { class: 'muted' }, t.driver_phone),
+        (t.location_permission && (t.location_permission !== 'always' || !t.location_services_enabled)) && h('div', { class: 'warn' }, 'геолокация выключена')),
+      h('td', {}, h('b', { style: `color:${color(t)}` }, ago(t.recorded_at)),
+        t.recorded_at && h('div', { class: 'muted' }, `${bishkek(t.recorded_at)} · ${t.speed_kmh != null ? Math.round(t.speed_kmh) + ' км/ч' : ''} · батарея ${t.battery_pct ?? '—'}%`),
+        t.current_checkpoint && h('div', { class: 'muted' }, `чекпоинт: ${t.current_checkpoint}`)),
+      h('td', {}, t.lat != null && h('button', { class: 'secondary', onclick: () => showTrack(t) }, 'Трек'))))
+      : h('tr', {}, h('td', { colspan: 4, class: 'muted' }, 'Нет активных рейсов с водителем'))),
+  );
+});
+const showTrack = guard(async (t) => {
+  liveTripId = t.trip_id;
+  document.querySelectorAll('#liveTable tr').forEach((r) => r.classList.toggle('selected', r.dataset.trip === String(t.trip_id)));
+  const hours = Number($('#trackPeriod').value);
+  const from = new Date(Date.now() - hours * 3600e3).toISOString();
+  const pts = await api('GET', `/api/admin/trips/${t.trip_id}/track?from=${encodeURIComponent(from)}`);
+  if (!liveMap) return;
+  trackLayer.clearLayers();
+  if (!pts.length) return toast('За этот период трека нет');
+  const line = L.polyline(pts.map((p) => [p.lat, p.lon]), { color: '#c8102e', weight: 3 }).addTo(trackLayer);
+  pts.forEach((p) => L.circleMarker([p.lat, p.lon], { radius: 3, color: '#c8102e' }).bindTooltip(bishkek(p.recorded_at)).addTo(trackLayer));
+  liveMap.fitBounds(line.getBounds().pad(0.2), { maxZoom: 12 });
+});
+$('#trackPeriod').addEventListener('change', () => { if (liveTripId) showTrack({ trip_id: liveTripId }); });
+
+// ---------- настройки ----------
+const loadSettings = guard(async () => {
+  const st = await api('GET', '/api/admin/settings');
+  const f = $('#settingsForm');
+  f.trackingEnabled.checked = st.trackingEnabled;
+  f.trackingIntervalMinutes.value = st.trackingIntervalMinutes;
+  f.noSignalAlertMinutes.value = st.noSignalAlertMinutes;
+});
+$('#settingsForm').addEventListener('submit', guard(async (e) => {
+  e.preventDefault();
+  const f = e.target;
+  await api('PUT', '/api/admin/settings', {
+    trackingEnabled: f.trackingEnabled.checked,
+    trackingIntervalMinutes: Number(f.trackingIntervalMinutes.value),
+    noSignalAlertMinutes: Number(f.noSignalAlertMinutes.value),
+  });
+  toast('Настройки сохранены');
+}));
+
 // ---------- рейсы ----------
 const loadTrips = guard(async () => {
   const [trips, drivers] = await Promise.all([api('GET', `/api/admin/trips?active=${$('#activeOnly').checked ? 1 : 0}`), api('GET', '/api/admin/drivers')]);
@@ -281,6 +359,7 @@ $('#driverForm').addEventListener('submit', guard(async (e) => {
 }));
 
 // ---------- чекпоинты ----------
+const extraRoutes = [];
 const loadCheckpoints = guard(async () => {
   checkpoints = await api('GET', '/api/admin/checkpoints');
   const KIND = { city: 'город', territory: 'территория страны', border: 'граница', destination: 'пункт назначения' };
@@ -310,17 +389,21 @@ const loadCheckpoints = guard(async () => {
         loadCheckpoints();
       }) }, 'Сохранить')));
   };
-  const routes = [...new Set(checkpoints.map((c) => c.route_code))];
+  const routes = [...new Set([...checkpoints.map((c) => c.route_code), ...extraRoutes])];
   $('#checkpointsTable').replaceChildren(
     h('thead', {}, h('tr', {}, ...['№', 'Код для 1С', 'Фраза для клиента и 1С', 'Тип', 'Страна', 'Зоны', 'Дней до следующего', 'Акт.', ''].map((t) => h('th', {}, t)))),
     ...routes.map((r) => h('tbody', {}, h('tr', {}, h('th', { colspan: 9 }, `Маршрут ${r}`)), checkpoints.filter((c) => c.route_code === r).map(row), row({ route_code: r }))),
+    h('tbody', {}, h('tr', {}, h('td', { colspan: 9 }, h('button', { class: 'secondary', onclick: () => {
+      const code = (prompt('Код нового маршрута латиницей, например BISHKEK-SPB. Этот же код 1С передаёт в рейсе (routeCode).') || '').trim().toUpperCase();
+      if (code) { extraRoutes.push(code); loadCheckpoints(); }
+    } }, '+ Новый маршрут')))),
   );
 });
 
 // ---------- уведомления ----------
 const loadAlerts = guard(async () => {
   const alerts = await api('GET', `/api/admin/alerts${$('#alertsAll').checked ? '?all=1' : ''}`);
-  const TYPE = { no_data: 'Нет данных', location_disabled: 'Геолокация выключена' };
+  const TYPE = { no_data: 'Нет данных', location_disabled: 'Геолокация выключена', no_signal: 'Нет связи с машиной' };
   $('#alertsTable').replaceChildren(
     h('thead', {}, h('tr', {}, ...['Когда', 'Что', 'Рейс / водитель', ''].map((t) => h('th', {}, t)))),
     h('tbody', {}, alerts.length ? alerts.map((a) => h('tr', {},
@@ -374,7 +457,7 @@ async function start() {
   showTab('points');
   refreshBadge();
   clearInterval(start.timer);
-  start.timer = setInterval(() => { refreshBadge(); if (!$('#tab-points').classList.contains('hidden') && !document.activeElement?.closest('#pointsTable')) loadPoints(); }, 60_000);
+  start.timer = setInterval(() => { refreshBadge(); if (!$('#tab-points').classList.contains('hidden') && !document.activeElement?.closest('#pointsTable')) loadPoints(); if (!$('#tab-live').classList.contains('hidden')) loadLive(); }, 60_000);
 }
 
 if (token) start(); else logout();

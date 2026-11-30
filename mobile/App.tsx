@@ -4,6 +4,7 @@ import { StatusBar } from 'expo-status-bar';
 import { api, ApiError, getToken, setToken } from './src/api';
 import { applyMe, clearState, getLocationHealth } from './src/capture';
 import { registerBackgroundWork, unregisterBackgroundWork } from './src/tasks';
+import { stopTracking } from './src/tracking';
 import { LoginScreen } from './src/screens/LoginScreen';
 import { PermissionScreen } from './src/screens/PermissionScreen';
 import { TripScreen } from './src/screens/TripScreen';
@@ -40,6 +41,7 @@ export default function App() {
   async function logout() {
     await api.logout().catch(() => {});
     await unregisterBackgroundWork();
+    await stopTracking().catch(() => {});
     await setToken(null);
     await clearState();
     setScreen('login');

@@ -236,3 +236,53 @@ describe('админ-панель', () => {
     expect(r.statusCode).toBe(403);
   });
 });
+
+describe('живой трек для логиста', () => {
+  it('приложение шлёт трек каждые 5 минут, логист видит последнюю позицию и трек; клиент — нет', async () => {
+    const ctx = await setup();
+    const { driver, tripId } = await tripWithDriver(ctx);
+    const me = (await driver('GET', '/api/driver/me')).json();
+    expect(me.tracking).toEqual({ enabled: true, intervalMinutes: 5 });
+
+    ctx.clock.t = new Date('2026-11-30T03:20:00Z');
+    const pts = [0, 5, 10].map((m) => ({ clientUuid: uuid(), lat: 43 + m / 100, lon: 75, accuracy: 20, speed: 80, recordedAt: new Date(Date.parse('2026-11-30T03:05:00Z') + m * 60_000).toISOString(), battery: 70 }));
+    const r = (await driver('POST', '/api/driver/track', { points: pts })).json();
+    expect(r.results.map((x: any) => x.status)).toEqual(['accepted', 'accepted', 'accepted']);
+    expect(r).toMatchObject({ tracking: true, intervalMinutes: 5 });
+
+    const live = (await ctx.admin('GET', '/api/admin/live')).json();
+    expect(live[0]).toMatchObject({ number: 'МР-001', lat: 43.1, recorded_at: '2026-11-30T03:15:00.000Z', speed_kmh: 80 });
+    expect((await ctx.admin('GET', `/api/admin/trips/${tripId}/track`)).json()).toHaveLength(3);
+    expect(JSON.stringify((await ctx.integ('GET', '/api/client/waybills/WB-1/location')).json())).not.toContain('43.1');
+  });
+
+  it('точка трека в окне 10:00 становится точкой среза', async () => {
+    const ctx = await setup();
+    const { driver } = await tripWithDriver(ctx);
+    ctx.clock.t = new Date('2026-11-30T04:06:00Z');
+    await driver('POST', '/api/driver/track', { points: [{ clientUuid: uuid(), lat: 50, lon: 57, recordedAt: '2026-11-30T04:04:00Z' }] });
+    const pending = (await ctx.admin('GET', '/api/admin/points?status=pending')).json();
+    expect(pending).toHaveLength(1);
+    expect(pending[0].slot_at).toBe('2026-11-30T04:00:00.000Z');
+    // следующая точка трека в том же окне дубль не создаёт
+    await driver('POST', '/api/driver/track', { points: [{ clientUuid: uuid(), lat: 50.01, lon: 57, recordedAt: '2026-11-30T04:09:00Z' }] });
+    expect((await ctx.admin('GET', '/api/admin/points?status=pending')).json()).toHaveLength(1);
+  });
+
+  it('интервал настраивается в админ-панели; «Нет связи» при долгом отсутствии трека', async () => {
+    const ctx = await setup();
+    const { driver } = await tripWithDriver(ctx);
+    const st = (await ctx.admin('PUT', '/api/admin/settings', { trackingIntervalMinutes: 10, noSignalAlertMinutes: 30 })).json();
+    expect(st).toMatchObject({ trackingIntervalMinutes: 10, noSignalAlertMinutes: 30, trackingEnabled: true });
+    expect((await driver('GET', '/api/driver/me')).json().tracking.intervalMinutes).toBe(10);
+
+    ctx.clock.t = new Date('2026-11-30T03:31:00Z');
+    await ctx.scheduler.tick();
+    await ctx.scheduler.tick();
+    let alerts = (await ctx.admin('GET', '/api/admin/alerts')).json().filter((a: any) => a.type === 'no_signal');
+    expect(alerts).toHaveLength(1);
+    await driver('POST', '/api/driver/track', { points: [{ clientUuid: uuid(), lat: 43, lon: 75, recordedAt: '2026-11-30T03:30:00Z' }] });
+    alerts = (await ctx.admin('GET', '/api/admin/alerts')).json().filter((a: any) => a.type === 'no_signal');
+    expect(alerts).toHaveLength(0);
+  });
+});

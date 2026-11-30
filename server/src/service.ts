@@ -6,6 +6,17 @@ import { getCheckpoint, listCheckpoints, nextCheckpointEta, suggestCheckpoint, t
 import { formatBishkek, slotForRecordedAt } from './slots.js';
 import { hashPassword } from './auth.js';
 
+export interface Settings {
+  /** Отправлять живой трек логисту */
+  trackingEnabled: boolean;
+  /** Интервал отправки трека, минут (по решению заказчика — 5) */
+  trackingIntervalMinutes: number;
+  /** Через сколько минут без трека логист получает уведомление «Нет связи с машиной» */
+  noSignalAlertMinutes: number;
+}
+
+export const DEFAULT_SETTINGS: Settings = { trackingEnabled: true, trackingIntervalMinutes: 5, noSignalAlertMinutes: 60 };
+
 export class AppError extends Error {
   constructor(public status: number, public code: string, message: string) {
     super(message);
@@ -351,6 +362,84 @@ export class Service {
       .prepare(`UPDATE location_points SET address_auto = COALESCE(?, address_auto), suggested_checkpoint_id = COALESCE(?, suggested_checkpoint_id),
                 address_text = COALESCE(address_text, ?) WHERE id = ? AND status = 'pending'`)
       .run(geo?.text ?? null, suggested?.id ?? null, suggested?.phrase ?? null, id);
+  }
+
+  // ---------- Живой трек для логиста ----------
+
+  getSettings(): Settings {
+    const rows = this.db.prepare('SELECT key, value FROM settings').all() as { key: string; value: string }[];
+    const m = Object.fromEntries(rows.map((r) => [r.key, JSON.parse(r.value)]));
+    return { ...DEFAULT_SETTINGS, ...m };
+  }
+
+  updateSettings(patch: Partial<Settings>): Settings {
+    const up = this.db.prepare('INSERT INTO settings (key, value) VALUES (?,?) ON CONFLICT(key) DO UPDATE SET value = excluded.value');
+    this.db.transaction(() => {
+      for (const [k, v] of Object.entries(patch)) if (k in DEFAULT_SETTINGS && v !== undefined) up.run(k, JSON.stringify(v));
+    })();
+    return this.getSettings();
+  }
+
+  /**
+   * Приём точек трека (каждые N минут, автоматически). Точка трека, попавшая в окно среза 10:00/22:00,
+   * сама становится точкой среза, если отдельная ещё не пришла, — так срез не теряется.
+   * Возвращает id созданных точек срезов, чтобы их геокодировать.
+   */
+  ingestTrack(driverId: number, points: (IncomingPoint & { speed?: number | null })[]): { results: { clientUuid: string; status: 'accepted' | 'duplicate' | 'rejected'; error?: string }[]; slotPointIds: number[] } {
+    const now = this.now();
+    const results: { clientUuid: string; status: 'accepted' | 'duplicate' | 'rejected'; error?: string }[] = [];
+    const slotPointIds: number[] = [];
+    const insert = this.db.prepare(`INSERT OR IGNORE INTO track_points (client_uuid, trip_id, driver_id, lat, lon, accuracy_m, speed_kmh, recorded_at, received_at, battery_pct)
+                                    VALUES (?,?,?,?,?,?,?,?,?,?)`);
+    this.db.transaction(() => {
+      for (const p of points) {
+        const recordedAt = new Date(p.recordedAt);
+        if (Number.isNaN(recordedAt.getTime()) || recordedAt.getTime() > now.getTime() + 5 * 60_000) {
+          results.push({ clientUuid: p.clientUuid, status: 'rejected', error: 'BAD_TIME' });
+          continue;
+        }
+        const tripId = this.tripForRecordedAt(driverId, recordedAt, p.tripId);
+        if (!tripId) {
+          results.push({ clientUuid: p.clientUuid, status: 'rejected', error: 'NO_ACTIVE_TRIP' });
+          continue;
+        }
+        const r = insert.run(p.clientUuid, tripId, driverId, p.lat, p.lon, p.accuracy ?? null, p.speed ?? null, recordedAt.toISOString(), now.toISOString(), p.battery ?? null);
+        results.push({ clientUuid: p.clientUuid, status: r.changes ? 'accepted' : 'duplicate' });
+        if (!r.changes) continue;
+        this.db.prepare("UPDATE alerts SET resolved_at = ? WHERE type = 'no_signal' AND trip_id = ? AND resolved_at IS NULL").run(now.toISOString(), tripId);
+        const slot = slotForRecordedAt(recordedAt, this.cfg.slotHoursBishkek, this.cfg.noDataAfterMinutes);
+        if (slot) {
+          try {
+            const res = this.ingestPoint(driverId, { ...p, clientUuid: `track:${p.clientUuid}`, tripId });
+            if (!res.duplicate) slotPointIds.push(res.point.id);
+          } catch {
+            /* точка среза необязательна */
+          }
+        }
+      }
+    })();
+    return { results, slotPointIds };
+  }
+
+  /** Машины онлайн: активные рейсы с последней точкой трека */
+  liveTrips() {
+    return this.db
+      .prepare(`SELECT t.id AS trip_id, t.number, t.route, t.vehicle, d.id AS driver_id, d.full_name AS driver_name, d.phone AS driver_phone,
+                d.location_permission, d.location_services_enabled, c.phrase AS current_checkpoint,
+                tp.lat, tp.lon, tp.accuracy_m, tp.speed_kmh, tp.recorded_at, tp.battery_pct
+                FROM trips t JOIN drivers d ON d.id = t.driver_id
+                LEFT JOIN checkpoints c ON c.id = t.current_checkpoint_id
+                LEFT JOIN track_points tp ON tp.id = (SELECT id FROM track_points WHERE trip_id = t.id ORDER BY recorded_at DESC LIMIT 1)
+                WHERE t.status IN ('planned','in_transit')
+                ORDER BY t.number`)
+      .all();
+  }
+
+  tripTrack(tripId: number, from?: string, to?: string) {
+    return this.db
+      .prepare(`SELECT lat, lon, accuracy_m, speed_kmh, recorded_at, battery_pct FROM track_points
+                WHERE trip_id = ? AND recorded_at >= ? AND recorded_at <= ? ORDER BY recorded_at LIMIT 20000`)
+      .all(tripId, from ?? '0000', to ?? '9999');
   }
 
   // ---------- Подтверждение логистом ----------

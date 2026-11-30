@@ -120,7 +120,7 @@ CREATE INDEX IF NOT EXISTS points_trip ON location_points(trip_id, recorded_at);
 
 CREATE TABLE IF NOT EXISTS alerts (
   id INTEGER PRIMARY KEY,
-  type TEXT NOT NULL CHECK (type IN ('no_data','location_disabled')),
+  type TEXT NOT NULL CHECK (type IN ('no_data','location_disabled','no_signal')),
   trip_id INTEGER REFERENCES trips(id) ON DELETE CASCADE,
   driver_id INTEGER REFERENCES drivers(id),
   slot_at TEXT,
@@ -147,6 +147,29 @@ CREATE TABLE IF NOT EXISTS outbox (
 CREATE TABLE IF NOT EXISTS client_push_settings (
   client_id TEXT PRIMARY KEY,
   enabled INTEGER NOT NULL DEFAULT 1
+);
+
+-- Живой трек для логиста: приложение шлёт автоматически раз в N минут (по умолчанию 5).
+-- Клиенту не показывается; клиент видит только подтверждённые точки срезов.
+CREATE TABLE IF NOT EXISTS track_points (
+  id INTEGER PRIMARY KEY,
+  client_uuid TEXT NOT NULL UNIQUE,
+  trip_id INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
+  driver_id INTEGER NOT NULL REFERENCES drivers(id),
+  lat REAL NOT NULL,
+  lon REAL NOT NULL,
+  accuracy_m REAL,
+  speed_kmh REAL,
+  recorded_at TEXT NOT NULL,
+  received_at TEXT NOT NULL,
+  battery_pct INTEGER
+);
+CREATE INDEX IF NOT EXISTS track_trip_time ON track_points(trip_id, recorded_at);
+
+-- Настройки, которые логист меняет в админ-панели
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS job_state (

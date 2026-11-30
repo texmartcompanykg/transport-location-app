@@ -6,6 +6,7 @@
  * 1. Периодическая фоновая задача (WorkManager на Android, BGTaskScheduler на iOS) — не чаще раза в 15 минут.
  * 2. Data-push от сервера в момент среза (FCM high priority на Android проходит Doze; на iOS — silent push).
  * Оба вызывают один и тот же runCycle, повторная съёмка по одному срезу исключена.
+ * Задача живого трека (каждые N минут) определена в ./tracking и подключается через ./capture.
  */
 import * as TaskManager from 'expo-task-manager';
 import * as BackgroundTask from 'expo-background-task';

@@ -1,0 +1,57 @@
+import { useCallback, useEffect, useState } from 'react';
+import { ActivityIndicator, View } from 'react-native';
+import { StatusBar } from 'expo-status-bar';
+import { api, ApiError, getToken, setToken } from './src/api';
+import { applyMe, clearState, getLocationHealth } from './src/capture';
+import { registerBackgroundWork, unregisterBackgroundWork } from './src/tasks';
+import { LoginScreen } from './src/screens/LoginScreen';
+import { PermissionScreen } from './src/screens/PermissionScreen';
+import { TripScreen } from './src/screens/TripScreen';
+import { s } from './src/theme';
+
+type Screen = 'loading' | 'login' | 'permission' | 'trip';
+
+export default function App() {
+  const [screen, setScreen] = useState<Screen>('loading');
+  const [driverName, setDriverName] = useState('');
+
+  const afterLogin = useCallback(async () => {
+    try {
+      const me = await api.me();
+      setDriverName(me.driver.fullName);
+      await applyMe(me);
+    } catch (e) {
+      if (e instanceof ApiError && (e.status === 401 || e.status === 403)) {
+        await setToken(null);
+        setScreen('login');
+        return;
+      }
+      // нет связи — продолжаем с сохранёнными данными
+    }
+    await registerBackgroundWork().catch(() => {});
+    const health = await getLocationHealth();
+    setScreen(health.permission === 'always' ? 'trip' : 'permission');
+  }, []);
+
+  useEffect(() => {
+    void (async () => ((await getToken()) ? afterLogin() : setScreen('login')))();
+  }, [afterLogin]);
+
+  async function logout() {
+    await api.logout().catch(() => {});
+    await unregisterBackgroundWork();
+    await setToken(null);
+    await clearState();
+    setScreen('login');
+  }
+
+  return (
+    <View style={s.screen}>
+      <StatusBar style="dark" />
+      {screen === 'loading' && <ActivityIndicator style={{ flex: 1 }} />}
+      {screen === 'login' && <LoginScreen onLoggedIn={afterLogin} />}
+      {screen === 'permission' && <PermissionScreen onDone={() => setScreen('trip')} />}
+      {screen === 'trip' && <TripScreen driverName={driverName} onLogout={logout} onFixPermission={() => setScreen('permission')} />}
+    </View>
+  );
+}

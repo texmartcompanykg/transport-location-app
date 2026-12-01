@@ -2,7 +2,7 @@ import type { DB } from './db.js';
 import type { Config } from './config.js';
 import type { Geocoder } from './geocoder.js';
 import { enqueue, type ClientNotifyMessage } from './integrations.js';
-import { getCheckpoint, listCheckpoints, nextCheckpointEta, suggestCheckpoint, type Checkpoint } from './checkpoints.js';
+import { daysToDestination, getCheckpoint, listCheckpoints, nextCheckpointEta, suggestCheckpoint, type Checkpoint } from './checkpoints.js';
 import { formatBishkek, slotForRecordedAt } from './slots.js';
 import { hashPassword } from './auth.js';
 
@@ -35,6 +35,10 @@ export interface TripRow {
   vehicle: string | null;
   route_code: string | null;
   current_checkpoint_id: number | null;
+  eta_auto: string | null;
+  eta_manual: string | null;
+  eta_manual_reason: string | null;
+  eta_notified: string | null;
   status: TripStatus;
   driver_id: number | null;
   driver_assigned_at: string | null;
@@ -281,6 +285,8 @@ export class Service {
       this.db
         .prepare('UPDATE trips SET status = ?, closed_at = ?, driver_id = CASE WHEN ? THEN NULL ELSE driver_id END WHERE id = ?')
         .run(status, closing ? (trip.closed_at ?? now) : null, closing ? 1 : 0, tripId);
+      const arrivedNow = (status === 'arrived' || status === 'completed') && trip.status !== 'arrived' && trip.status !== 'completed';
+      if (arrivedNow) this.notifyClients(this.getTrip(tripId), 'arrived', null);
       return this.getTrip(tripId);
     })();
   }
@@ -486,11 +492,17 @@ export class Service {
         .run(cp?.id ?? null, text, by, now.toISOString(), id);
 
       const current = getCheckpoint(this.db, trip.current_checkpoint_id);
+      const advanced = !!cp && (!current || cp.seq > current.seq);
       if (cp && (!current || cp.seq >= current.seq)) {
         this.db.prepare('UPDATE trips SET current_checkpoint_id = ? WHERE id = ?').run(cp.id, trip.id);
       }
       const point = this.getPoint(id);
-      this.emitConfirmed(point, this.getTrip(trip.id));
+      // Push клиенту — только когда груз прошёл новый чекпоинт, а не на каждую точку
+      if (advanced) {
+        this.recalcEta(trip.id);
+        const updated = this.getTrip(trip.id);
+        this.notifyClients(updated, this.isDelayed(updated) ? 'delay' : 'checkpoint_passed', point.address_text);
+      }
       return point;
     })();
   }
@@ -534,28 +546,78 @@ export class Service {
     return entered ? nextCheckpointEta(listCheckpoints(this.db, cur.route_code, true), cur, entered) : null;
   }
 
-  private emitConfirmed(p: PointRow, trip: TripRow) {
-    const now = this.now();
-    const waybills = this.tripWaybills(trip.id);
-    const next = this.nextFor(trip);
+  // ---------- Срок прибытия ----------
 
-    const updatedAt = formatBishkek(new Date(p.slot_at ?? p.recorded_at));
+  /** Срок по нормативам: дата прохождения текущего чекпоинта + «дней до пункта назначения» */
+  private recalcEta(tripId: number) {
+    const trip = this.getTrip(tripId);
+    const cur = getCheckpoint(this.db, trip.current_checkpoint_id);
+    if (!cur) return;
+    const entered = this.checkpointEnteredAt(trip.id, cur.id);
+    const days = daysToDestination(listCheckpoints(this.db, cur.route_code, true), cur);
+    const eta = entered && days !== null ? new Date(entered.getTime() + days * 86400_000).toISOString() : null;
+    this.db.prepare('UPDATE trips SET eta_auto = ? WHERE id = ?').run(eta, tripId);
+  }
+
+  /** Действующий срок прибытия: ручной от логиста важнее расчётного */
+  etaFor(trip: TripRow): { at: Date; manual: boolean; reason: string | null } | null {
+    if (trip.eta_manual) return { at: new Date(trip.eta_manual), manual: true, reason: trip.eta_manual_reason };
+    if (trip.eta_auto) return { at: new Date(trip.eta_auto), manual: false, reason: null };
+    return null;
+  }
+
+  /** Задержка: новый срок позже ранее сообщённого клиенту больше чем на 12 часов */
+  private isDelayed(trip: TripRow): boolean {
+    const eta = this.etaFor(trip);
+    return !!eta && !!trip.eta_notified && eta.at.getTime() - new Date(trip.eta_notified).getTime() > 12 * 3600_000;
+  }
+
+  /** Логист вручную задаёт срок прибытия рейса (null — вернуть расчётный) */
+  setManualEta(tripId: number, date: string | null, reason: string | null, by: string): TripRow {
+    return this.db.transaction(() => {
+      this.getTrip(tripId);
+      // Дата без времени — считаем прибытие к концу рабочего дня по Бишкеку (18:00 = 12:00 UTC)
+      const at = date ? new Date(/^\d{4}-\d{2}-\d{2}$/.test(date) ? `${date}T12:00:00Z` : date) : null;
+      if (at && Number.isNaN(at.getTime())) throw new AppError(400, 'BAD_DATE', 'Неверная дата');
+      this.db.prepare('UPDATE trips SET eta_manual = ?, eta_manual_reason = ? WHERE id = ?').run(at?.toISOString() ?? null, at ? (reason ?? `Изменено: ${by}`) : null, tripId);
+      const trip = this.getTrip(tripId);
+      if (this.isDelayed(trip)) this.notifyClients(trip, 'delay', null);
+      return trip;
+    })();
+  }
+
+  private etaView(trip: TripRow) {
+    const eta = this.etaFor(trip);
+    if (!eta) return null;
+    const daysLeft = Math.max(0, Math.ceil((eta.at.getTime() - this.now().getTime()) / 86400_000));
+    return { date: formatBishkek(eta.at).split(',')[0], daysLeft, manual: eta.manual };
+  }
+
+  /** Push клиентам всех накладных рейса (через бэкенд приложения Red Express) */
+  private notifyClients(trip: TripRow, event: ClientNotifyMessage['event'], locationText: string | null) {
+    const now = this.now();
+    const eta = event === 'arrived' ? null : this.etaView(trip);
+    const etaText = eta ? `Ожидаемое прибытие: ${eta.date} (примерно ${eta.daysLeft} дн.).` : '';
     const disabled = new Set(
       (this.db.prepare('SELECT client_id FROM client_push_settings WHERE enabled = 0').all() as { client_id: string }[]).map((r) => r.client_id),
     );
-    for (const w of waybills) {
+    for (const w of this.tripWaybills(trip.id)) {
       if (!w.client_id || disabled.has(w.client_id)) continue;
+      const title = { checkpoint_passed: `Груз по накладной №${w.number}`, delay: `Задержка: накладная №${w.number}`, arrived: `Груз по накладной №${w.number} прибыл` }[event];
+      const body = {
+        checkpoint_passed: `${locationText}. ${etaText}`.trim(),
+        delay: `Срок прибытия перенесён. ${etaText}`.trim(),
+        arrived: 'Груз прибыл на склад.',
+      }[event];
       const n: ClientNotifyMessage = {
-        type: 'waybill_location_updated',
-        clientId: w.client_id,
-        waybillNumber: w.number,
-        title: `Накладная ${w.number}`,
-        body: `Текущее местоположение: ${p.address_text}`,
-        locationText: p.address_text!,
-        updatedAt,
-        next: next ? { text: next.checkpoint.phrase, expectedAt: next.expectedAt ? formatBishkek(next.expectedAt).split(',')[0] : null } : null,
+        type: 'waybill_event', event, clientId: w.client_id, waybillNumber: w.number, title, body,
+        locationText, eta, deepLink: { screen: 'trip', waybillNumber: w.number }, createdAt: now.toISOString(),
       };
       enqueue(this.db, 'client_notify', n, now);
+    }
+    if (event !== 'arrived') {
+      const e = this.etaFor(trip);
+      if (e) this.db.prepare('UPDATE trips SET eta_notified = ? WHERE id = ?').run(e.at.toISOString(), trip.id);
     }
   }
 
@@ -568,7 +630,7 @@ export class Service {
   waybillLocation(waybillNumber: string) {
     const w = this.db.prepare('SELECT number, trip_id FROM waybills WHERE number = ?').get(waybillNumber) as { number: string; trip_id: number | null } | undefined;
     if (!w) throw new AppError(404, 'WAYBILL_NOT_FOUND', 'Накладная не найдена');
-    if (!w.trip_id) return { waybill: w.number, trip: null, current: null, next: null, history: [] };
+    if (!w.trip_id) return { waybill: w.number, trip: null, current: null, next: null, eta: null, history: [] };
     const trip = this.getTrip(w.trip_id);
     const points = this.db
       .prepare("SELECT address_text, recorded_at, slot_at, lat, lon, checkpoint_id FROM location_points WHERE trip_id = ? AND status = 'confirmed' ORDER BY recorded_at DESC")
@@ -585,6 +647,7 @@ export class Service {
       trip: { number: trip.number, route: trip.route, status: trip.status },
       current: points[0] ? item(points[0]) : null,
       next: next ? { text: next.checkpoint.phrase, expectedAt: next.expectedAt ? formatBishkek(next.expectedAt).split(',')[0] : null } : null,
+      eta: trip.status === 'arrived' || trip.status === 'completed' ? null : this.etaView(trip),
       history: points.map(item),
     };
   }

@@ -276,7 +276,7 @@ const loadTrips = guard(async () => {
   const [trips, drivers] = await Promise.all([api('GET', `/api/admin/trips?active=${$('#activeOnly').checked ? 1 : 0}`), api('GET', '/api/admin/drivers')]);
   const free = drivers.filter((d) => d.role === 'international' && d.active);
   $('#tripsTable').replaceChildren(
-    h('thead', {}, h('tr', {}, ...['Рейс', 'Выезд / машина', 'Статус', 'Водитель', 'Последний чекпоинт', ''].map((t) => h('th', {}, t)))),
+    h('thead', {}, h('tr', {}, ...['Рейс', 'Выезд / машина', 'Статус', 'Водитель', 'Последний чекпоинт', 'Срок прибытия', ''].map((t) => h('th', {}, t)))),
     h('tbody', {}, trips.map((t) => {
       const active = t.status === 'planned' || t.status === 'in_transit';
       const sel = h('select', { disabled: !active }, h('option', { value: '' }, '— не привязан —'),
@@ -301,6 +301,18 @@ const loadTrips = guard(async () => {
         h('td', {}, st),
         h('td', {}, sel),
         h('td', {}, t.current_checkpoint || '—', h('div', { class: 'muted' }, `последняя точка: ${bishkek(t.last_point_at)}`)),
+        h('td', {},
+          (t.eta_manual || t.eta_auto) ? h('div', {}, bishkek(t.eta_manual || t.eta_auto).split(' ')[0]) : '—',
+          h('div', { class: 'muted' }, t.eta_manual ? `вручную${t.eta_manual_reason ? ': ' + t.eta_manual_reason : ''}` : t.eta_auto ? 'по нормативу' : ''),
+          active && h('button', { class: 'link', onclick: guard(async () => {
+            const cur = (t.eta_manual || t.eta_auto || '').slice(0, 10);
+            const date = prompt('Срок прибытия (ГГГГ-ММ-ДД). Пусто — вернуть расчёт по нормативу.', cur);
+            if (date === null) return;
+            const reason = date ? prompt('Причина (увидит только логист)', t.eta_manual_reason || '') : null;
+            await api('POST', `/api/admin/trips/${t.id}/eta`, { date: date || null, reason: reason || null });
+            toast(date ? 'Срок изменён. Если он позже прежнего, клиенты получат уведомление о задержке.' : 'Срок снова считается по нормативу');
+            loadTrips();
+          }) }, 'изменить')),
         h('td', {}, h('button', { class: 'secondary', onclick: () => showTrip(t.id) }, 'Подробнее')));
     })),
   );
@@ -375,7 +387,11 @@ const loadCheckpoints = guard(async () => {
       active: h('input', { type: 'checkbox', checked: c.id ? !!c.active : true }),
     };
     f.kind.value = c.kind || 'territory';
-    return h('tr', {}, h('td', {}, f.seq), h('td', {}, f.code), h('td', {}, f.phrase), h('td', {}, f.kind), h('td', {}, f.country), h('td', {}, f.zones), h('td', {}, f.days), h('td', {}, f.active),
+    // Дней до пункта назначения = сумма «дней до следующего» по оставшимся чекпоинтам маршрута
+    const rest = checkpoints.filter((x) => x.route_code === c.route_code && x.active && x.seq >= (c.seq ?? Infinity)).sort((a, b) => a.seq - b.seq);
+    const toDest = c.id && rest.slice(0, -1).every((x) => x.days_to_next !== null) ? rest.slice(0, -1).reduce((sum, x) => sum + x.days_to_next, 0) : null;
+    return h('tr', {}, h('td', {}, f.seq), h('td', {}, f.code), h('td', {}, f.phrase), h('td', {}, f.kind), h('td', {}, f.country), h('td', {}, f.zones), h('td', {}, f.days),
+      h('td', { class: 'muted' }, toDest === null ? '—' : String(toDest)), h('td', {}, f.active),
       h('td', {}, h('button', { class: 'secondary', onclick: guard(async () => {
         const zones = f.zones.value.split(';').map((s) => s.trim()).filter(Boolean).map((s) => {
           const [lat, lon, radiusKm] = s.split(',').map(Number);
@@ -391,9 +407,9 @@ const loadCheckpoints = guard(async () => {
   };
   const routes = [...new Set([...checkpoints.map((c) => c.route_code), ...extraRoutes])];
   $('#checkpointsTable').replaceChildren(
-    h('thead', {}, h('tr', {}, ...['№', 'Код', 'Фраза для клиента', 'Тип', 'Страна', 'Зоны', 'Дней до следующего', 'Акт.', ''].map((t) => h('th', {}, t)))),
-    ...routes.map((r) => h('tbody', {}, h('tr', {}, h('th', { colspan: 9 }, `Маршрут ${r}`)), checkpoints.filter((c) => c.route_code === r).map(row), row({ route_code: r }))),
-    h('tbody', {}, h('tr', {}, h('td', { colspan: 9 }, h('button', { class: 'secondary', onclick: () => {
+    h('thead', {}, h('tr', {}, ...['№', 'Код', 'Фраза для клиента', 'Тип', 'Страна', 'Зоны', 'Дней до следующего', 'Дней до назначения', 'Акт.', ''].map((t) => h('th', {}, t)))),
+    ...routes.map((r) => h('tbody', {}, h('tr', {}, h('th', { colspan: 10 }, `Маршрут ${r}`)), checkpoints.filter((c) => c.route_code === r).map(row), row({ route_code: r }))),
+    h('tbody', {}, h('tr', {}, h('td', { colspan: 10 }, h('button', { class: 'secondary', onclick: () => {
       const code = (prompt('Код нового маршрута латиницей, например BISHKEK-SPB. Этот же код 1С передаёт в рейсе (routeCode).') || '').trim().toUpperCase();
       if (code) { extraRoutes.push(code); loadCheckpoints(); }
     } }, '+ Новый маршрут')))),

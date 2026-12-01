@@ -92,7 +92,12 @@ describe('сценарии приёмки (п. 7 ТЗ)', () => {
     await ctx.scheduler.tick();
     // В 1С местоположение не отправляется — только push клиентам через бэкенд приложения
     expect(ctx.sender.sent.every((s) => s.kind === 'client_notify')).toBe(true);
-    expect(ctx.sender.sent[0].payload).toMatchObject({ locationText: 'На территории Казахстана', next: { text: 'На границе Казахстана с Россией', expectedAt: '02.12.2026' } });
+    // KZ_TERRITORY → назначение: 2 + 0 + 2 + 1 = 5 дней от 30.11 10:00 → 05.12.2026
+    expect(ctx.sender.sent[0].payload).toMatchObject({
+      type: 'waybill_event', event: 'checkpoint_passed', title: 'Груз по накладной №WB-1',
+      body: 'На территории Казахстана. Ожидаемое прибытие: 05.12.2026 (примерно 5 дн.).',
+      eta: { date: '05.12.2026', daysLeft: 5, manual: false }, deepLink: { screen: 'trip', waybillNumber: 'WB-1' },
+    });
     expect(ctx.sender.sent.filter((s) => s.kind === 'client_notify').map((s) => s.payload.clientId).sort()).toEqual(['C1', 'C2']);
     expect(tripId).toBeGreaterThan(0);
   });
@@ -284,5 +289,54 @@ describe('живой трек для логиста', () => {
     await driver('POST', '/api/driver/track', { points: [{ clientUuid: uuid(), lat: 43, lon: 75, recordedAt: '2026-11-30T03:30:00Z' }] });
     alerts = (await ctx.admin('GET', '/api/admin/alerts')).json().filter((a: any) => a.type === 'no_signal');
     expect(alerts).toHaveLength(0);
+  });
+});
+
+describe('push клиенту и срок прибытия', () => {
+  async function confirmAt(ctx: Awaited<ReturnType<typeof setup>>, driver: any, recordedAt: string, country: string) {
+    ctx.clock.t = new Date(Date.parse(recordedAt) + 60_000);
+    ctx.geocoder.result = { text: country, country };
+    const r = await driver('POST', '/api/driver/points', { points: [{ clientUuid: uuid(), lat: 50, lon: 57, recordedAt }] });
+    const id = r.json().results[0].pointId;
+    await ctx.svc.geocodePoint(id);
+    await ctx.admin('POST', `/api/admin/points/${id}/confirm`, {});
+    await ctx.scheduler.tick();
+  }
+  const events = (ctx: Awaited<ReturnType<typeof setup>>) => ctx.sender.sent.filter((s) => s.payload.waybillNumber === 'WB-1').map((s) => s.payload.event);
+
+  it('push только при прохождении нового чекпоинта, не на каждую точку', async () => {
+    const ctx = await setup();
+    const { driver } = await tripWithDriver(ctx);
+    await confirmAt(ctx, driver, '2026-11-30T04:00:00Z', 'Казахстан');
+    await confirmAt(ctx, driver, '2026-11-30T16:00:00Z', 'Казахстан'); // тот же чекпоинт
+    expect(events(ctx)).toEqual(['checkpoint_passed']);
+    await confirmAt(ctx, driver, '2026-12-02T04:00:00Z', 'Россия');
+    expect(events(ctx)).toEqual(['checkpoint_passed', 'checkpoint_passed']);
+    const loc = (await ctx.integ('GET', '/api/client/waybills/WB-1/location')).json();
+    expect(loc.eta).toMatchObject({ date: '05.12.2026', manual: false }); // 02.12 + 2 + 1 дня
+  });
+
+  it('груз отстаёт от норматива → push «задержка»', async () => {
+    const ctx = await setup();
+    const { driver } = await tripWithDriver(ctx);
+    await confirmAt(ctx, driver, '2026-11-30T04:00:00Z', 'Казахстан'); // прибытие 05.12
+    await confirmAt(ctx, driver, '2026-12-03T04:00:00Z', 'Россия'); // на сутки позже → прибытие 06.12
+    expect(events(ctx)).toEqual(['checkpoint_passed', 'delay']);
+    expect(ctx.sender.sent.filter((s) => s.payload.waybillNumber === 'WB-1').at(-1)!.payload.body).toBe('Срок прибытия перенесён. Ожидаемое прибытие: 06.12.2026 (примерно 3 дн.).');
+  });
+
+  it('логист вручную меняет срок; более поздний срок → push «задержка»; прибытие → push «прибыл»', async () => {
+    const ctx = await setup();
+    const { driver, tripId } = await tripWithDriver(ctx);
+    await confirmAt(ctx, driver, '2026-11-30T04:00:00Z', 'Казахстан');
+    const t = (await ctx.admin('POST', `/api/admin/trips/${tripId}/eta`, { date: '2026-12-08', reason: 'Очередь на границе' })).json();
+    expect(t.eta_manual).toBe('2026-12-08T12:00:00.000Z');
+    await ctx.scheduler.tick();
+    expect((await ctx.integ('GET', '/api/client/waybills/WB-1/location')).json().eta).toMatchObject({ date: '08.12.2026', manual: true });
+    await ctx.admin('POST', `/api/admin/trips/${tripId}/eta`, { date: '2026-12-07' }); // раньше — без push
+    await ctx.integ('POST', '/api/1c/trips/TR-001/status', { status: 'arrived' });
+    await ctx.scheduler.tick();
+    expect(events(ctx)).toEqual(['checkpoint_passed', 'delay', 'arrived']);
+    expect(ctx.sender.sent.filter((s) => s.payload.waybillNumber === 'WB-1').at(-1)!.payload).toMatchObject({ title: 'Груз по накладной №WB-1 прибыл', body: 'Груз прибыл на склад.' });
   });
 });

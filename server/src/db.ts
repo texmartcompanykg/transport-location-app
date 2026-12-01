@@ -63,6 +63,10 @@ CREATE TABLE IF NOT EXISTS trips (
   vehicle TEXT,
   route_code TEXT,                    -- шаблон маршрута с чекпоинтами, напр. BISHKEK-MOSCOW
   current_checkpoint_id INTEGER REFERENCES checkpoints(id),
+  eta_auto TEXT,                      -- срок прибытия по нормативам чекпоинтов
+  eta_manual TEXT,                    -- срок, установленный логистом вручную (имеет приоритет)
+  eta_manual_reason TEXT,
+  eta_notified TEXT,                  -- срок, который последним сообщили клиентам (для push «задержка»)
   status TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned','in_transit','arrived','completed','cancelled')),
   driver_id INTEGER REFERENCES drivers(id),
   driver_assigned_at TEXT,

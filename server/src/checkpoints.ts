@@ -121,3 +121,20 @@ export function nextCheckpointEta(
   }
   return null;
 }
+
+/**
+ * Сколько дней по нормативу от текущего чекпоинта до пункта назначения: сумма «дней до следующего»
+ * по всем оставшимся чекпоинтам. null, если для какого-то участка норматив не задан.
+ */
+export function daysToDestination(list: Checkpoint[], current: Checkpoint): number | null {
+  const ordered = list.filter((c) => c.active).sort((a, b) => a.seq - b.seq);
+  const idx = ordered.findIndex((c) => c.id === current.id);
+  if (idx < 0) return null;
+  let days = 0;
+  for (let i = idx; i < ordered.length - 1; i++) {
+    const d = ordered[i].days_to_next;
+    if (d === null) return null;
+    days += d;
+  }
+  return days;
+}

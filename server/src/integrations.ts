@@ -7,16 +7,23 @@ import type { DB } from './db.js';
  * Местоположение в 1С не отправляется (решение заказчика 01.12.2026): клиент получает его только отсюда.
  */
 
-/** Сообщение бэкенду приложения Red Express / ЛК для отправки push клиенту (п. 4.5.3) */
+/**
+ * Сообщение бэкенду приложения Red Express / ЛК для отправки push клиенту (п. 4.5.3).
+ * Push уходит не на каждую точку, а только по событиям:
+ * checkpoint_passed — груз прошёл чекпоинт; delay — срок прибытия сдвинулся позже; arrived — груз прибыл на склад.
+ * По нажатию приложение открывает экран рейса по накладной (deepLink).
+ */
 export interface ClientNotifyMessage {
-  type: 'waybill_location_updated';
+  type: 'waybill_event';
+  event: 'checkpoint_passed' | 'delay' | 'arrived';
   clientId: string;
   waybillNumber: string;
   title: string;
   body: string;
-  locationText: string;
-  updatedAt: string;
-  next: { text: string; expectedAt: string | null } | null;
+  locationText: string | null;
+  eta: { date: string; daysLeft: number; manual: boolean } | null;
+  deepLink: { screen: 'trip'; waybillNumber: string };
+  createdAt: string;
 }
 
 export interface Sender {

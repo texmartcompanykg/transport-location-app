@@ -202,6 +202,10 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
       const b = z.object({ driverId: z.number().int().positive().nullable(), reason: z.string().optional() }).parse(req.body);
       return b.driverId ? svc.assignDriver(id(req), b.driverId, by(req), b.reason) : svc.unassignDriver(id(req), by(req), b.reason);
     });
+    r.post('/api/admin/trips/:id/eta', async (req) => {
+      const b = z.object({ date: z.string().nullable(), reason: z.string().max(300).nullable().optional() }).parse(req.body);
+      return svc.setManualEta(id(req), b.date, b.reason ?? null, by(req));
+    });
     r.post('/api/admin/trips/:id/status', async (req) => svc.setTripStatus(id(req), z.object({ status: tripStatus }).parse(req.body).status, by(req)));
 
     // Точки

@@ -20,7 +20,6 @@ export interface Config {
   /** Сколько дней хранить точки после закрытия рейса, п. 6.6 (не менее 3 месяцев) */
   retentionDaysAfterClose: number;
   geocoder: { provider: 'nominatim' | 'none'; url: string; userAgent: string; email?: string };
-  onec: { url?: string; user?: string; password?: string };
   /** Бэкенд приложения Red Express / ЛК, который рассылает push клиентам */
   clientNotify: { webhookUrl?: string; apiKey?: string };
   /** Токен Expo Push (необязателен) для пробуждения приложения водителя в момент среза */
@@ -43,7 +42,6 @@ export function loadConfig(): Config {
       userAgent: env.GEOCODER_USER_AGENT ?? 're-driver-location-server/0.1',
       email: env.GEOCODER_EMAIL,
     },
-    onec: { url: env.ONEC_URL, user: env.ONEC_USER, password: env.ONEC_PASSWORD },
     clientNotify: { webhookUrl: env.CLIENT_NOTIFY_WEBHOOK_URL, apiKey: env.CLIENT_NOTIFY_API_KEY },
     expoAccessToken: env.EXPO_ACCESS_TOKEN,
   };

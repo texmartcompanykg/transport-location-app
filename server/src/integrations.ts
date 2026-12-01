@@ -1,26 +1,11 @@
 import type { DB } from './db.js';
 
 /**
- * Исходящие интеграции идут через таблицу outbox: запись создаётся в той же транзакции,
- * что и подтверждение точки, и отправляется воркером с повторами. Так статус не теряется,
- * если 1С или бэкенд клиентского приложения временно недоступны.
+ * Исходящие уведомления идут через таблицу outbox: запись создаётся в той же транзакции,
+ * что и подтверждение точки, и отправляется воркером с повторами. Так уведомление не теряется,
+ * если бэкенд клиентского приложения временно недоступен.
+ * Местоположение в 1С не отправляется (решение заказчика 01.12.2026): клиент получает его только отсюда.
  */
-
-/** Сообщение в 1С о пройденном чекпоинте рейса. 1С распространяет его на все накладные рейса. */
-export interface OneCLocationMessage {
-  type: 'trip_location_confirmed';
-  pointId: number;
-  tripExternalId: string | null;
-  tripNumber: string;
-  waybills: string[];
-  checkpointCode: string | null;
-  locationText: string;
-  recordedAt: string;
-  slotAt: string | null;
-  confirmedAt: string;
-  confirmedBy: string;
-  next: { checkpointCode: string; phrase: string; expectedAt: string | null } | null;
-}
 
 /** Сообщение бэкенду приложения Red Express / ЛК для отправки push клиенту (п. 4.5.3) */
 export interface ClientNotifyMessage {
@@ -31,37 +16,32 @@ export interface ClientNotifyMessage {
   body: string;
   locationText: string;
   updatedAt: string;
+  next: { text: string; expectedAt: string | null } | null;
 }
 
 export interface Sender {
-  send(kind: 'onec' | 'client_notify', payload: unknown): Promise<void>;
+  send(kind: OutboxKind, payload: unknown): Promise<void>;
 }
 
-export function enqueue(db: DB, kind: 'onec' | 'client_notify', payload: unknown, now: Date): void {
+export type OutboxKind = 'client_notify';
+
+export function enqueue(db: DB, kind: OutboxKind, payload: unknown, now: Date): void {
   db.prepare('INSERT INTO outbox (kind, payload, next_attempt_at, created_at) VALUES (?,?,?,?)').run(
     kind, JSON.stringify(payload), now.toISOString(), now.toISOString(),
   );
 }
 
-/** HTTP-отправка: в 1С (HTTP-сервис) и в бэкенд клиентского приложения (webhook). Без URL — сообщение остаётся в очереди для опроса 1С. */
+/** HTTP-отправка в бэкенд клиентского приложения (webhook), который рассылает push. Без URL сообщение ждёт в очереди. */
 export class HttpSender implements Sender {
   constructor(
-    private opts: { onecUrl?: string; onecUser?: string; onecPassword?: string; clientWebhookUrl?: string; clientWebhookKey?: string },
+    private opts: { clientWebhookUrl?: string; clientWebhookKey?: string },
     private fetchImpl: typeof fetch = fetch,
   ) {}
 
-  async send(kind: 'onec' | 'client_notify', payload: unknown): Promise<void> {
+  async send(_kind: OutboxKind, payload: unknown): Promise<void> {
     const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-    let url: string | undefined;
-    if (kind === 'onec') {
-      url = this.opts.onecUrl;
-      if (this.opts.onecUser) {
-        headers.Authorization = 'Basic ' + Buffer.from(`${this.opts.onecUser}:${this.opts.onecPassword ?? ''}`).toString('base64');
-      }
-    } else {
-      url = this.opts.clientWebhookUrl;
-      if (this.opts.clientWebhookKey) headers['X-Api-Key'] = this.opts.clientWebhookKey;
-    }
+    if (this.opts.clientWebhookKey) headers['X-Api-Key'] = this.opts.clientWebhookKey;
+    const url = this.opts.clientWebhookUrl;
     if (!url) throw new NotConfigured();
     const res = await this.fetchImpl(url, { method: 'POST', headers, body: JSON.stringify(payload), signal: AbortSignal.timeout(15_000) });
     if (!res.ok) throw new Error(`HTTP ${res.status}: ${(await res.text()).slice(0, 300)}`);
@@ -78,7 +58,7 @@ export class NotConfigured extends Error {
 export async function flushOutbox(db: DB, sender: Sender, now: Date, limit = 50): Promise<{ sent: number; failed: number }> {
   const rows = db
     .prepare('SELECT id, kind, payload, attempts FROM outbox WHERE sent_at IS NULL AND next_attempt_at <= ? ORDER BY id LIMIT ?')
-    .all(now.toISOString(), limit) as { id: number; kind: 'onec' | 'client_notify'; payload: string; attempts: number }[];
+    .all(now.toISOString(), limit) as { id: number; kind: OutboxKind; payload: string; attempts: number }[];
   let sent = 0;
   let failed = 0;
   for (const row of rows) {

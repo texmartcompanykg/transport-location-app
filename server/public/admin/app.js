@@ -157,7 +157,7 @@ function renderPoints(points) {
           pending && h('button', { onclick: guard(async (e) => {
             e.stopPropagation();
             await api('POST', `/api/admin/points/${p.id}/confirm`, { checkpointId: sel.value ? Number(sel.value) : null, text: text.value });
-            toast('Подтверждено и отправлено в 1С');
+            toast('Подтверждено: местоположение видно клиенту');
             loadPoints();
           }) }, 'Подтвердить'),
           pending && h('button', { class: 'secondary', onclick: guard(async (e) => {
@@ -391,7 +391,7 @@ const loadCheckpoints = guard(async () => {
   };
   const routes = [...new Set([...checkpoints.map((c) => c.route_code), ...extraRoutes])];
   $('#checkpointsTable').replaceChildren(
-    h('thead', {}, h('tr', {}, ...['№', 'Код для 1С', 'Фраза для клиента и 1С', 'Тип', 'Страна', 'Зоны', 'Дней до следующего', 'Акт.', ''].map((t) => h('th', {}, t)))),
+    h('thead', {}, h('tr', {}, ...['№', 'Код', 'Фраза для клиента', 'Тип', 'Страна', 'Зоны', 'Дней до следующего', 'Акт.', ''].map((t) => h('th', {}, t)))),
     ...routes.map((r) => h('tbody', {}, h('tr', {}, h('th', { colspan: 9 }, `Маршрут ${r}`)), checkpoints.filter((c) => c.route_code === r).map(row), row({ route_code: r }))),
     h('tbody', {}, h('tr', {}, h('td', { colspan: 9 }, h('button', { class: 'secondary', onclick: () => {
       const code = (prompt('Код нового маршрута латиницей, например BISHKEK-SPB. Этот же код 1С передаёт в рейсе (routeCode).') || '').trim().toUpperCase();

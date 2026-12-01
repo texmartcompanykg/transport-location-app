@@ -38,13 +38,12 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at TEXT NOT NULL
 );
 
--- Справочник чекпоинтов по маршрутам. Клиенту и в 1С уходит общая фраза чекпоинта,
--- а не точный адрес (так сейчас работает ручная система в 1С).
+-- Справочник чекпоинтов по маршрутам. Клиенту уходит общая фраза чекпоинта, а не точный адрес.
 CREATE TABLE IF NOT EXISTS checkpoints (
   id INTEGER PRIMARY KEY,
   route_code TEXT NOT NULL,
   seq INTEGER NOT NULL,               -- порядок прохождения
-  code TEXT NOT NULL,                 -- код для 1С
+  code TEXT NOT NULL,                 -- код чекпоинта
   phrase TEXT NOT NULL,               -- «На границе Кыргызстана с Казахстаном»
   kind TEXT NOT NULL CHECK (kind IN ('city','territory','border','destination')),
   country TEXT,                       -- для territory: страна, как её отдаёт геокодер (Казахстан)
@@ -131,10 +130,10 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS alerts_no_data_once ON alerts(trip_id, slot_at) WHERE type = 'no_data';
 
--- Очередь исходящих сообщений с повторами: kind = onec (статус в 1С) | client_notify (push клиенту)
+-- Очередь исходящих сообщений с повторами: client_notify (push клиенту через бэкенд приложения Red Express)
 CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('onec','client_notify')),
+  kind TEXT NOT NULL CHECK (kind IN ('client_notify')),
   payload TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,

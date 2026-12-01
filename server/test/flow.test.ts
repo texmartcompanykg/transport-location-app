@@ -90,9 +90,9 @@ describe('сценарии приёмки (п. 7 ТЗ)', () => {
     }
 
     await ctx.scheduler.tick();
-    const onec = ctx.sender.sent.filter((s) => s.kind === 'onec');
-    expect(onec).toHaveLength(1);
-    expect(onec[0].payload).toMatchObject({ tripExternalId: 'TR-001', waybills: ['WB-1', 'WB-2'], checkpointCode: 'KZ_TERRITORY', locationText: 'На территории Казахстана' });
+    // В 1С местоположение не отправляется — только push клиентам через бэкенд приложения
+    expect(ctx.sender.sent.every((s) => s.kind === 'client_notify')).toBe(true);
+    expect(ctx.sender.sent[0].payload).toMatchObject({ locationText: 'На территории Казахстана', next: { text: 'На границе Казахстана с Россией', expectedAt: '02.12.2026' } });
     expect(ctx.sender.sent.filter((s) => s.kind === 'client_notify').map((s) => s.payload.clientId).sort()).toEqual(['C1', 'C2']);
     expect(tripId).toBeGreaterThan(0);
   });

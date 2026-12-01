@@ -19,7 +19,7 @@ const app = buildApp(svc, { logger: true });
 
 const scheduler = new Scheduler(
   svc,
-  new HttpSender({ onecUrl: cfg.onec.url, onecUser: cfg.onec.user, onecPassword: cfg.onec.password, clientWebhookUrl: cfg.clientNotify.webhookUrl, clientWebhookKey: cfg.clientNotify.apiKey }),
+  new HttpSender({ clientWebhookUrl: cfg.clientNotify.webhookUrl, clientWebhookKey: cfg.clientNotify.apiKey }),
   new ExpoDriverPusher(cfg.expoAccessToken),
   (msg, err) => app.log.error({ err }, msg),
 );

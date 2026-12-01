@@ -18,7 +18,7 @@ export class FakeGeocoder implements Geocoder {
 export class FakeSender implements Sender {
   sent: { kind: string; payload: any }[] = [];
   fail = false;
-  async send(kind: 'onec' | 'client_notify', payload: unknown) {
+  async send(kind: 'client_notify', payload: unknown) {
     if (this.fail) throw new Error('down');
     this.sent.push({ kind, payload });
   }

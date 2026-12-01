@@ -1,7 +1,7 @@
 import type { DB } from './db.js';
 import type { Config } from './config.js';
 import type { Geocoder } from './geocoder.js';
-import { enqueue, type ClientNotifyMessage, type OneCLocationMessage } from './integrations.js';
+import { enqueue, type ClientNotifyMessage } from './integrations.js';
 import { getCheckpoint, listCheckpoints, nextCheckpointEta, suggestCheckpoint, type Checkpoint } from './checkpoints.js';
 import { formatBishkek, slotForRecordedAt } from './slots.js';
 import { hashPassword } from './auth.js';
@@ -76,7 +76,7 @@ export interface IncomingPoint {
 
 /**
  * Вся бизнес-логика: рейсы и привязка водителей, приём точек, подтверждение логистом,
- * выгрузка в 1С, данные для клиента. Время передаётся снаружи (`now`), чтобы его можно было подменить в тестах.
+ * данные для клиента (местоположение в 1С не отправляется). Время передаётся снаружи (`now`), чтобы его можно было подменить в тестах.
  */
 export class Service {
   constructor(
@@ -462,7 +462,7 @@ export class Service {
 
   /**
    * Подтверждение точки (п. 4.4). Логист выбирает чекпоинт (по умолчанию — подсказка) и может поправить текст.
-   * После подтверждения статус уходит в 1С по рейсу, клиенты получают push.
+   * После подтверждения местоположение сразу видно клиенту под всеми накладными рейса, клиенты получают push.
    */
   confirmPoint(id: number, by: string, edit: { checkpointId?: number | null; text?: string | null } = {}): PointRow {
     const now = this.now();
@@ -537,23 +537,7 @@ export class Service {
   private emitConfirmed(p: PointRow, trip: TripRow) {
     const now = this.now();
     const waybills = this.tripWaybills(trip.id);
-    const cp = getCheckpoint(this.db, p.checkpoint_id);
     const next = this.nextFor(trip);
-    const msg: OneCLocationMessage = {
-      type: 'trip_location_confirmed',
-      pointId: p.id,
-      tripExternalId: trip.external_id,
-      tripNumber: trip.number,
-      waybills: waybills.map((w) => w.number),
-      checkpointCode: cp?.code ?? null,
-      locationText: p.address_text!,
-      recordedAt: p.recorded_at,
-      slotAt: p.slot_at,
-      confirmedAt: p.confirmed_at!,
-      confirmedBy: p.confirmed_by!,
-      next: next ? { checkpointCode: next.checkpoint.code, phrase: next.checkpoint.phrase, expectedAt: next.expectedAt?.toISOString() ?? null } : null,
-    };
-    enqueue(this.db, 'onec', msg, now);
 
     const updatedAt = formatBishkek(new Date(p.slot_at ?? p.recorded_at));
     const disabled = new Set(
@@ -569,18 +553,10 @@ export class Service {
         body: `Текущее местоположение: ${p.address_text}`,
         locationText: p.address_text!,
         updatedAt,
+        next: next ? { text: next.checkpoint.phrase, expectedAt: next.expectedAt ? formatBishkek(next.expectedAt).split(',')[0] : null } : null,
       };
       enqueue(this.db, 'client_notify', n, now);
     }
-  }
-
-  // ---------- Для 1С ----------
-
-  /** Подтверждённые местоположения после указанного id — для режима, когда 1С сама опрашивает сервер */
-  confirmedUpdatesSince(afterOutboxId: number, limit = 200) {
-    return (this.db
-      .prepare("SELECT id, payload, created_at FROM outbox WHERE kind = 'onec' AND id > ? ORDER BY id LIMIT ?")
-      .all(afterOutboxId, limit) as { id: number; payload: string; created_at: string }[]).map((r) => ({ id: r.id, ...JSON.parse(r.payload) }));
   }
 
   // ---------- Для клиента ----------

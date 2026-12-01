@@ -272,7 +272,7 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
     );
   });
 
-  // ================= Интеграции: 1С и бэкенд приложения Red Express / ЛК =================
+  // ================= Интеграции: 1С (рейсы, накладные, водители) и бэкенд приложения Red Express / ЛК =================
   const integrationAuth = async (req: FastifyRequest, reply: FastifyReply) => {
     const key = req.headers['x-api-key'];
     if (!svc.cfg.integrationApiKey || typeof key !== 'string' || !safeEqual(key, svc.cfg.integrationApiKey)) {
@@ -310,12 +310,6 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
     r.post('/api/1c/trips/:externalId/status', async (req) => {
       return svc.setTripStatus(svc.tripByExternalId(ext(req)).id, z.object({ status: tripStatus }).parse(req.body).status, '1С');
     });
-    /** Режим опроса: 1С забирает подтверждённые местоположения после последнего полученного id */
-    r.get('/api/1c/location-updates', async (req) => {
-      const q = z.object({ after: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(500).default(200) }).parse(req.query);
-      return svc.confirmedUpdatesSince(q.after, q.limit);
-    });
-
     /** Для приложения Red Express и личного кабинета: блок местоположения под накладной */
     r.get('/api/client/waybills/:number/location', async (req) => svc.waybillLocation(z.string().parse((req.params as any).number)));
     r.get('/api/client/clients/:clientId/push', async (req) => ({ enabled: svc.getClientPush((req.params as any).clientId) }));

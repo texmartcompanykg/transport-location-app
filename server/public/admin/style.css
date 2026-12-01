@@ -50,3 +50,5 @@ td input, td select { width: 100%; }
 .login h1 { font-size: 18px; margin: 0; }
 .toast { position: fixed; bottom: 16px; right: 16px; background: var(--text); color: #fff; padding: 10px 14px; border-radius: 8px; max-width: 420px; }
 td input.wide { min-width: 260px; }
+form.grid label.wide { grid-column: 1 / -1; }
+form.grid textarea { width: 100%; box-sizing: border-box; }

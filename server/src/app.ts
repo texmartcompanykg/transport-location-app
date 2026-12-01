@@ -3,7 +3,7 @@ import fastifyStatic from '@fastify/static';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
 import { z, ZodError } from 'zod';
-import { AppError, Service, normalizePhone as normalize } from './service.js';
+import { AppError, Service, normalizePhone as normalize, type TripRow } from './service.js';
 import { bearer, createSession, deleteSession, resolveSession, safeEqual, verifyPassword } from './auth.js';
 import { listCheckpoints } from './checkpoints.js';
 import { nextSlot, previousSlot } from './slots.js';
@@ -59,13 +59,16 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
       return { ok: true };
     });
 
-    /** Текущий рейс и расписание срезов. Если рейса нет — приложение ничего не передаёт. */
+    /** Водитель, его машина и рейс, найденный по госномеру, расписание срезов. Если рейса «в пути» нет — приложение ничего не передаёт. */
     r.get('/api/driver/me', async (req) => {
-      const trip = svc.activeTripForDriver(req.driverId!);
+      const trip = svc.currentTripForDriver(req.driverId!);
       const now = svc.now();
       return {
         driver: publicDriver(svc.getDriver(req.driverId!)),
-        trip: trip && { id: trip.id, number: trip.number, route: trip.route, departureDate: trip.departure_date, vehicle: trip.vehicle, status: trip.status },
+        // Рейс «в пути» по госномеру машины: только для него идёт передача местоположения
+        trip: trip?.status === 'in_transit' ? publicTrip(trip) : null,
+        // Запланированный рейс машины: водитель видит его и может нажать «Начать рейс» при выезде
+        plannedTrip: trip?.status === 'planned' ? publicTrip(trip) : null,
         tracking: (() => {
           const st = svc.getSettings();
           return { enabled: st.trackingEnabled, intervalMinutes: st.trackingIntervalMinutes };
@@ -78,6 +81,14 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
         },
         serverTime: now.toISOString(),
       };
+    });
+
+    /** Водитель отмечает выезд по запланированному рейсу своей машины */
+    r.post('/api/driver/trip/start', async (req) => {
+      const trip = svc.currentTripForDriver(req.driverId!);
+      if (!trip) throw new AppError(404, 'NO_TRIP', 'Для вашей машины нет рейса. Обратитесь к логисту.');
+      const d = svc.getDriver(req.driverId!);
+      return publicTrip(svc.startTrip(trip.id, `Водитель ${d.full_name}`));
     });
 
     /** Живой трек: приложение отправляет автоматически раз в N минут, пачкой из офлайн-очереди */
@@ -169,9 +180,13 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
     r.get('/api/admin/drivers', async () => svc.listDrivers());
     r.post('/api/admin/drivers', async (req) => {
       const b = z
-        .object({ phone: z.string().min(5), fullName: z.string().min(2), password: z.string().min(6), externalId: z.string().nullish(), role: z.enum(['sprinter', 'international']).optional() })
+        .object({ phone: z.string().min(5), fullName: z.string().min(2), password: z.string().min(6), vehiclePlate: z.string().max(20).nullish(), role: z.enum(['sprinter', 'international']).optional() })
         .parse(req.body);
       return svc.createDriver(b);
+    });
+    r.put('/api/admin/drivers/:id', async (req) => {
+      const b = z.object({ fullName: z.string().min(2).optional(), phone: z.string().min(5).optional(), vehiclePlate: z.string().max(20).nullable().optional() }).parse(req.body);
+      return svc.updateDriver(id(req), b);
     });
     r.post('/api/admin/drivers/:id/password', async (req) => {
       svc.setDriverPassword(id(req), z.object({ password: z.string().min(6) }).parse(req.body).password);
@@ -188,19 +203,19 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
     r.post('/api/admin/trips', async (req) => {
       const b = z
         .object({
-          externalId: z.string().nullish(), number: z.string().min(1), route: z.string().min(1), departureDate: z.string().nullish(),
-          vehicle: z.string().nullish(), routeCode: z.string().nullish(), waybills: z.array(z.object({ number: z.string(), clientId: z.string().nullish() })).optional(),
+          id: z.number().int().positive().nullish(), number: z.string().min(1), route: z.string().min(1), departureDate: z.string().nullish(),
+          vehiclePlate: z.string().min(2).max(20), routeCode: z.string().nullish(), waybills: z.array(z.object({ number: z.string(), clientId: z.string().nullish() })).optional(),
         })
         .parse(req.body);
       return svc.upsertTrip(b);
     });
     r.get('/api/admin/trips/:id', async (req) => {
       const t = svc.getTrip(id(req));
-      return { trip: t, waybills: svc.tripWaybills(t.id), drivers: svc.driverHistory(t.id), points: svc.listPoints({ tripId: t.id }) };
+      return { trip: t, waybills: svc.tripWaybills(t.id), drivers: svc.tripDrivers(t.id), points: svc.listPoints({ tripId: t.id }) };
     });
-    r.post('/api/admin/trips/:id/driver', async (req) => {
-      const b = z.object({ driverId: z.number().int().positive().nullable(), reason: z.string().optional() }).parse(req.body);
-      return b.driverId ? svc.assignDriver(id(req), b.driverId, by(req), b.reason) : svc.unassignDriver(id(req), by(req), b.reason);
+    r.post('/api/admin/trips/:id/eta', async (req) => {
+      const b = z.object({ date: z.string().nullable(), reason: z.string().max(300).nullable().optional() }).parse(req.body);
+      return svc.setManualEta(id(req), b.date, b.reason ?? null, by(req));
     });
     r.post('/api/admin/trips/:id/status', async (req) => svc.setTripStatus(id(req), z.object({ status: tripStatus }).parse(req.body).status, by(req)));
 
@@ -272,7 +287,7 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
     );
   });
 
-  // ================= Интеграции: 1С и бэкенд приложения Red Express / ЛК =================
+  // ================= Бэкенд приложения Red Express / ЛК клиента =================
   const integrationAuth = async (req: FastifyRequest, reply: FastifyReply) => {
     const key = req.headers['x-api-key'];
     if (!svc.cfg.integrationApiKey || typeof key !== 'string' || !safeEqual(key, svc.cfg.integrationApiKey)) {
@@ -282,40 +297,6 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
 
   app.register(async (r) => {
     r.addHook('preHandler', integrationAuth);
-    const ext = (req: FastifyRequest) => z.string().min(1).parse((req.params as any).externalId);
-    const driverRef = z.object({ driverExternalId: z.string().optional(), driverPhone: z.string().optional() });
-
-    /** 1С создаёт/обновляет рейс с накладными; можно сразу передать водителя и статус */
-    r.put('/api/1c/trips/:externalId', async (req) => {
-      const b = z
-        .object({
-          number: z.string().min(1), route: z.string().min(1), departureDate: z.string().nullish(), vehicle: z.string().nullish(), routeCode: z.string().nullish(),
-          status: tripStatus.optional(), waybills: z.array(z.object({ number: z.string(), clientId: z.string().nullish() })).optional(),
-        })
-        .merge(driverRef)
-        .parse(req.body);
-      let trip = svc.upsertTrip({ ...b, externalId: ext(req) });
-      if (b.driverExternalId || b.driverPhone) {
-        trip = svc.assignDriver(trip.id, svc.findDriver({ externalId: b.driverExternalId, phone: b.driverPhone }), '1С');
-      }
-      if (b.status && b.status !== trip.status) trip = svc.setTripStatus(trip.id, b.status, '1С');
-      return trip;
-    });
-    r.post('/api/1c/trips/:externalId/driver', async (req) => {
-      const b = driverRef.extend({ reason: z.string().optional() }).parse(req.body);
-      const trip = svc.tripByExternalId(ext(req));
-      if (!b.driverExternalId && !b.driverPhone) return svc.unassignDriver(trip.id, '1С', b.reason);
-      return svc.assignDriver(trip.id, svc.findDriver({ externalId: b.driverExternalId, phone: b.driverPhone }), '1С', b.reason);
-    });
-    r.post('/api/1c/trips/:externalId/status', async (req) => {
-      return svc.setTripStatus(svc.tripByExternalId(ext(req)).id, z.object({ status: tripStatus }).parse(req.body).status, '1С');
-    });
-    /** Режим опроса: 1С забирает подтверждённые местоположения после последнего полученного id */
-    r.get('/api/1c/location-updates', async (req) => {
-      const q = z.object({ after: z.coerce.number().int().min(0).default(0), limit: z.coerce.number().int().min(1).max(500).default(200) }).parse(req.query);
-      return svc.confirmedUpdatesSince(q.after, q.limit);
-    });
-
     /** Для приложения Red Express и личного кабинета: блок местоположения под накладной */
     r.get('/api/client/waybills/:number/location', async (req) => svc.waybillLocation(z.string().parse((req.params as any).number)));
     r.get('/api/client/clients/:clientId/push', async (req) => ({ enabled: svc.getClientPush((req.params as any).clientId) }));
@@ -334,5 +315,9 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
 }
 
 function publicDriver(d: any) {
-  return d && { id: d.id, fullName: d.full_name, phone: d.phone };
+  return d && { id: d.id, fullName: d.full_name, phone: d.phone, vehiclePlate: d.vehicle_plate };
+}
+
+function publicTrip(t: TripRow) {
+  return { id: t.id, number: t.number, route: t.route, departureDate: t.departure_date, vehiclePlate: t.vehicle_plate, status: t.status };
 }

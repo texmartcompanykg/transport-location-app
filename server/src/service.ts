@@ -1,8 +1,8 @@
 import type { DB } from './db.js';
 import type { Config } from './config.js';
 import type { Geocoder } from './geocoder.js';
-import { enqueue, type ClientNotifyMessage, type OneCLocationMessage } from './integrations.js';
-import { getCheckpoint, listCheckpoints, nextCheckpointEta, suggestCheckpoint, type Checkpoint } from './checkpoints.js';
+import { enqueue, type ClientNotifyMessage } from './integrations.js';
+import { daysToDestination, getCheckpoint, listCheckpoints, nextCheckpointEta, suggestCheckpoint, type Checkpoint } from './checkpoints.js';
 import { formatBishkek, slotForRecordedAt } from './slots.js';
 import { hashPassword } from './auth.js';
 
@@ -28,16 +28,19 @@ export type TripStatus = 'planned' | 'in_transit' | 'arrived' | 'completed' | 'c
 
 export interface TripRow {
   id: number;
-  external_id: string | null;
   number: string;
   route: string;
   departure_date: string | null;
-  vehicle: string | null;
+  vehicle_plate: string;
   route_code: string | null;
   current_checkpoint_id: number | null;
+  eta_auto: string | null;
+  eta_manual: string | null;
+  eta_manual_reason: string | null;
+  eta_notified: string | null;
   status: TripStatus;
-  driver_id: number | null;
-  driver_assigned_at: string | null;
+  departed_at: string | null;
+  departed_by: string | null;
   closed_at: string | null;
   created_at: string;
 }
@@ -75,8 +78,8 @@ export interface IncomingPoint {
 }
 
 /**
- * Вся бизнес-логика: рейсы и привязка водителей, приём точек, подтверждение логистом,
- * выгрузка в 1С, данные для клиента. Время передаётся снаружи (`now`), чтобы его можно было подменить в тестах.
+ * Вся бизнес-логика: рейсы и привязка машин по госномеру, приём точек, подтверждение логистом,
+ * данные и push для клиента. Время передаётся снаружи (`now`), чтобы его можно было подменить в тестах.
  */
 export class Service {
   constructor(
@@ -88,39 +91,51 @@ export class Service {
 
   // ---------- Водители ----------
 
-  createDriver(input: { phone: string; fullName: string; password: string; externalId?: string | null; role?: 'sprinter' | 'international' }) {
+  createDriver(input: { phone: string; fullName: string; password: string; vehiclePlate?: string | null; role?: 'sprinter' | 'international' }) {
     const phone = normalizePhone(input.phone);
     try {
       const r = this.db
-        .prepare('INSERT INTO drivers (external_id, phone, full_name, role, password_hash, created_at) VALUES (?,?,?,?,?,?)')
-        .run(input.externalId ?? null, phone, input.fullName, input.role ?? 'international', hashPassword(input.password), this.now().toISOString());
+        .prepare('INSERT INTO drivers (phone, full_name, role, password_hash, vehicle_plate, created_at) VALUES (?,?,?,?,?,?)')
+        .run(phone, input.fullName, input.role ?? 'international', hashPassword(input.password), normalizePlate(input.vehiclePlate), this.now().toISOString());
       return this.getDriver(Number(r.lastInsertRowid));
     } catch (e) {
-      if (String(e).includes('UNIQUE')) throw new AppError(409, 'DRIVER_EXISTS', 'Водитель с таким телефоном или кодом 1С уже есть');
+      if (String(e).includes('UNIQUE')) throw new AppError(409, 'DRIVER_EXISTS', 'Водитель с таким телефоном уже есть');
       throw e;
     }
   }
 
-  getDriver(id: number) {
-    return this.db
-      .prepare('SELECT id, external_id, phone, full_name, role, active, location_permission, location_services_enabled, location_status_at, push_token IS NOT NULL AS has_push FROM drivers WHERE id = ?')
-      .get(id) as any;
+  /** Правка учётной записи водителя. Смена госномера = пересадка на другую машину (в т. ч. замена водителя в пути). */
+  updateDriver(id: number, patch: { fullName?: string; phone?: string; vehiclePlate?: string | null }) {
+    const d = this.getDriver(id);
+    if (!d) throw new AppError(404, 'DRIVER_NOT_FOUND', 'Водитель не найден');
+    const now = this.now().toISOString();
+    const plate = patch.vehiclePlate === undefined ? d.vehicle_plate : normalizePlate(patch.vehiclePlate);
+    try {
+      this.db
+        .prepare('UPDATE drivers SET full_name = ?, phone = ?, vehicle_plate = ? WHERE id = ?')
+        .run(patch.fullName ?? d.full_name, patch.phone ? normalizePhone(patch.phone) : d.phone, plate, id);
+    } catch (e) {
+      if (String(e).includes('UNIQUE')) throw new AppError(409, 'DRIVER_EXISTS', 'Водитель с таким телефоном уже есть');
+      throw e;
+    }
+    if (plate !== d.vehicle_plate) {
+      // Уведомление «геолокация выключена» относилось к прежней машине
+      this.db.prepare("UPDATE alerts SET resolved_at = ? WHERE type = 'location_disabled' AND driver_id = ? AND resolved_at IS NULL").run(now, id);
+    }
+    return this.getDriver(id);
   }
 
-  findDriver(ref: { driverId?: number; phone?: string; externalId?: string }) {
-    let row: any;
-    if (ref.driverId) row = this.db.prepare('SELECT id FROM drivers WHERE id = ?').get(ref.driverId);
-    else if (ref.externalId) row = this.db.prepare('SELECT id FROM drivers WHERE external_id = ?').get(ref.externalId);
-    else if (ref.phone) row = this.db.prepare('SELECT id FROM drivers WHERE phone = ?').get(normalizePhone(ref.phone));
-    if (!row) throw new AppError(404, 'DRIVER_NOT_FOUND', 'Водитель не найден');
-    return row.id as number;
+  getDriver(id: number) {
+    return this.db
+      .prepare('SELECT id, phone, full_name, role, vehicle_plate, active, location_permission, location_services_enabled, location_status_at, push_token IS NOT NULL AS has_push FROM drivers WHERE id = ?')
+      .get(id) as any;
   }
 
   listDrivers() {
     return this.db
-      .prepare(`SELECT d.id, d.external_id, d.phone, d.full_name, d.role, d.active, d.location_permission, d.location_services_enabled,
-                d.location_status_at, t.id AS trip_id, t.number AS trip_number
-                FROM drivers d LEFT JOIN trips t ON t.driver_id = d.id AND t.status IN ('planned','in_transit')
+      .prepare(`SELECT d.id, d.phone, d.full_name, d.role, d.vehicle_plate, d.active, d.location_permission, d.location_services_enabled,
+                d.location_status_at, t.id AS trip_id, t.number AS trip_number, t.status AS trip_status
+                FROM drivers d LEFT JOIN trips t ON t.id = ${CURRENT_TRIP_SQL('d.vehicle_plate')}
                 ORDER BY d.full_name`)
       .all();
   }
@@ -134,9 +149,24 @@ export class Service {
     this.db.prepare('UPDATE drivers SET push_token = ?, push_platform = ? WHERE id = ?').run(token, platform, driverId);
   }
 
-  /** Активный рейс водителя (п. 4.1.2) */
+  private plateOf(driverId: number): string | null {
+    return (this.db.prepare('SELECT vehicle_plate FROM drivers WHERE id = ?').get(driverId) as { vehicle_plate: string | null } | undefined)?.vehicle_plate ?? null;
+  }
+
+  /**
+   * Рейс водителя по госномеру его учётной записи: сначала рейс «в пути», иначе ближайший запланированный.
+   * Приложение водителя запрашивает его само; координаты принимаются только для рейса «в пути».
+   */
+  currentTripForDriver(driverId: number): TripRow | null {
+    const plate = this.plateOf(driverId);
+    if (!plate) return null;
+    return (this.db.prepare(`SELECT * FROM trips WHERE id = ${CURRENT_TRIP_SQL('?')}`).get(plate) as TripRow) ?? null;
+  }
+
+  /** Рейс «в пути» для машины водителя — только для него ведётся передача местоположения */
   activeTripForDriver(driverId: number): TripRow | null {
-    return (this.db.prepare("SELECT * FROM trips WHERE driver_id = ? AND status IN ('planned','in_transit')").get(driverId) as TripRow) ?? null;
+    const t = this.currentTripForDriver(driverId);
+    return t?.status === 'in_transit' ? t : null;
   }
 
   /**
@@ -164,30 +194,43 @@ export class Service {
 
   // ---------- Рейсы ----------
 
-  /** Создать/обновить рейс из 1С или админ-панели вместе со списком накладных */
+  /** Создать рейс или изменить существующий (по id или номеру) вместе со списком накладных */
   upsertTrip(input: {
-    externalId?: string | null;
+    id?: number | null;
     number: string;
     route: string;
     departureDate?: string | null;
-    vehicle?: string | null;
+    vehiclePlate: string;
     routeCode?: string | null;
     waybills?: { number: string; clientId?: string | null }[];
   }): TripRow {
     const now = this.now().toISOString();
+    const plate = normalizePlate(input.vehiclePlate);
+    if (!plate) throw new AppError(400, 'PLATE_REQUIRED', 'Укажите госномер машины');
     return this.db.transaction(() => {
-      let trip = input.externalId ? (this.db.prepare('SELECT * FROM trips WHERE external_id = ?').get(input.externalId) as TripRow | undefined) : undefined;
-      if (trip) {
-        this.db
-          .prepare('UPDATE trips SET number = ?, route = ?, departure_date = ?, vehicle = ?, route_code = COALESCE(?, route_code) WHERE id = ?')
-          .run(input.number, input.route, input.departureDate ?? null, input.vehicle ?? null, input.routeCode ?? null, trip.id);
-      } else {
-        const r = this.db
-          .prepare('INSERT INTO trips (external_id, number, route, departure_date, vehicle, route_code, created_at) VALUES (?,?,?,?,?,?,?)')
-          .run(input.externalId ?? null, input.number, input.route, input.departureDate ?? null, input.vehicle ?? null, input.routeCode ?? 'BISHKEK-MOSCOW', now);
-        trip = { id: Number(r.lastInsertRowid) } as TripRow;
+      let trip = input.id
+        ? this.getTrip(input.id)
+        : (this.db.prepare('SELECT * FROM trips WHERE number = ?').get(input.number) as TripRow | undefined);
+      try {
+        if (trip) {
+          this.db
+            .prepare('UPDATE trips SET number = ?, route = ?, departure_date = ?, vehicle_plate = ?, route_code = COALESCE(?, route_code) WHERE id = ?')
+            .run(input.number, input.route, input.departureDate ?? null, plate, input.routeCode ?? null, trip.id);
+        } else {
+          const r = this.db
+            .prepare('INSERT INTO trips (number, route, departure_date, vehicle_plate, route_code, created_at) VALUES (?,?,?,?,?,?)')
+            .run(input.number, input.route, input.departureDate ?? null, plate, input.routeCode ?? 'BISHKEK-MOSCOW', now);
+          trip = { id: Number(r.lastInsertRowid) } as TripRow;
+        }
+      } catch (e) {
+        if (String(e).includes('trips.number')) throw new AppError(409, 'TRIP_EXISTS', 'Рейс с таким номером уже есть');
+        if (String(e).includes('UNIQUE')) throw new AppError(409, 'VEHICLE_BUSY', `Машина ${plate} уже в пути по другому рейсу`);
+        throw e;
       }
       if (input.waybills) {
+        // Накладные, убранные из списка, отвязываются от рейса
+        const keep = new Set(input.waybills.map((w) => w.number));
+        for (const w of this.tripWaybills(trip.id)) if (!keep.has(w.number)) this.db.prepare('UPDATE waybills SET trip_id = NULL WHERE number = ?').run(w.number);
         const up = this.db.prepare(
           'INSERT INTO waybills (number, trip_id, client_id) VALUES (?,?,?) ON CONFLICT(number) DO UPDATE SET trip_id = excluded.trip_id, client_id = COALESCE(excluded.client_id, waybills.client_id)',
         );
@@ -203,20 +246,15 @@ export class Service {
     return t;
   }
 
-  tripByExternalId(externalId: string): TripRow {
-    const t = this.db.prepare('SELECT * FROM trips WHERE external_id = ?').get(externalId) as TripRow | undefined;
-    if (!t) throw new AppError(404, 'TRIP_NOT_FOUND', 'Рейс не найден');
-    return t;
-  }
-
   listTrips(filter: { active?: boolean } = {}) {
     const where = filter.active ? "WHERE t.status IN ('planned','in_transit')" : '';
     return this.db
-      .prepare(`SELECT t.*, d.full_name AS driver_name, d.phone AS driver_phone, c.phrase AS current_checkpoint,
+      .prepare(`SELECT t.*, c.phrase AS current_checkpoint,
+                (SELECT GROUP_CONCAT(d.full_name, ', ') FROM drivers d WHERE d.vehicle_plate = t.vehicle_plate AND d.active = 1) AS driver_names,
                 (SELECT COUNT(*) FROM waybills w WHERE w.trip_id = t.id) AS waybill_count,
-                (SELECT MAX(recorded_at) FROM location_points p WHERE p.trip_id = t.id) AS last_point_at
-                FROM trips t LEFT JOIN drivers d ON d.id = t.driver_id LEFT JOIN checkpoints c ON c.id = t.current_checkpoint_id
-                ${where} ORDER BY t.status IN ('planned','in_transit') DESC, t.departure_date DESC, t.id DESC LIMIT 500`)
+                (SELECT MAX(recorded_at) FROM track_points p WHERE p.trip_id = t.id) AS last_track_at
+                FROM trips t LEFT JOIN checkpoints c ON c.id = t.current_checkpoint_id
+                ${where} ORDER BY t.status = 'in_transit' DESC, t.status = 'planned' DESC, t.departure_date DESC, t.id DESC LIMIT 500`)
       .all();
   }
 
@@ -224,71 +262,52 @@ export class Service {
     return this.db.prepare('SELECT number, client_id FROM waybills WHERE trip_id = ? ORDER BY number').all(tripId) as any;
   }
 
+  /** Водители, закреплённые за машиной рейса сейчас, и те, кто фактически присылал координаты */
+  tripDrivers(tripId: number) {
+    const trip = this.getTrip(tripId);
+    return this.db
+      .prepare(`SELECT d.id, d.full_name, d.phone, d.vehicle_plate = ? AS on_vehicle,
+                (SELECT MIN(recorded_at) FROM track_points tp WHERE tp.trip_id = ? AND tp.driver_id = d.id) AS first_point_at,
+                (SELECT MAX(recorded_at) FROM track_points tp WHERE tp.trip_id = ? AND tp.driver_id = d.id) AS last_point_at
+                FROM drivers d
+                WHERE d.vehicle_plate = ? OR EXISTS (SELECT 1 FROM track_points tp WHERE tp.trip_id = ? AND tp.driver_id = d.id)
+                   OR EXISTS (SELECT 1 FROM location_points lp WHERE lp.trip_id = ? AND lp.driver_id = d.id)
+                ORDER BY on_vehicle DESC, d.full_name`)
+      .all(trip.vehicle_plate, tripId, tripId, trip.vehicle_plate, tripId, tripId);
+  }
+
   /**
-   * Привязка водителя к рейсу при выезде (п. 4.2.1) и замена в пути (п. 4.2.4).
-   * С момента привязки начинается передача координат.
+   * Выезд: рейс переходит «в пути», с этого момента приложение водителей этой машины передаёт местоположение.
+   * Отмечает логист в админ-панели или водитель кнопкой «Начать рейс».
    */
-  assignDriver(tripId: number, driverId: number, by: string, reason?: string): TripRow {
-    const now = this.now().toISOString();
-    return this.db.transaction(() => {
-      const trip = this.getTrip(tripId);
-      if (!ACTIVE_TRIP_STATUSES.includes(trip.status as any)) throw new AppError(409, 'TRIP_CLOSED', 'Рейс закрыт');
-      const driver = this.db.prepare('SELECT id, role, active FROM drivers WHERE id = ?').get(driverId) as any;
-      if (!driver || !driver.active) throw new AppError(404, 'DRIVER_NOT_FOUND', 'Водитель не найден');
-      if (driver.role !== 'international') throw new AppError(400, 'DRIVER_NOT_INTERNATIONAL', 'Водитель не отмечен как международник');
-      if (trip.driver_id === driverId) return trip;
-      const other = this.activeTripForDriver(driverId);
-      if (other) throw new AppError(409, 'DRIVER_BUSY', `Водитель уже привязан к активному рейсу ${other.number}`);
-      if (trip.driver_id) this.closeAssignment(trip.id, trip.driver_id, now, reason ?? 'Замена водителя');
-      this.db
-        .prepare("UPDATE trips SET driver_id = ?, driver_assigned_at = ?, status = CASE WHEN status = 'planned' THEN 'in_transit' ELSE status END WHERE id = ?")
-        .run(driverId, now, tripId);
-      this.db.prepare('INSERT INTO trip_driver_history (trip_id, driver_id, assigned_at, assigned_by, reason) VALUES (?,?,?,?,?)').run(tripId, driverId, now, by, reason ?? null);
-      return this.getTrip(tripId);
-    })();
+  startTrip(tripId: number, by: string): TripRow {
+    return this.setTripStatus(tripId, 'in_transit', by);
   }
 
-  unassignDriver(tripId: number, by: string, reason?: string): TripRow {
-    const now = this.now().toISOString();
-    return this.db.transaction(() => {
-      const trip = this.getTrip(tripId);
-      if (trip.driver_id) {
-        this.closeAssignment(trip.id, trip.driver_id, now, reason ?? `Отвязан: ${by}`);
-        this.db.prepare('UPDATE trips SET driver_id = NULL, driver_assigned_at = NULL WHERE id = ?').run(tripId);
-      }
-      return this.getTrip(tripId);
-    })();
-  }
-
-  private closeAssignment(tripId: number, driverId: number, now: string, reason: string) {
-    this.db
-      .prepare('UPDATE trip_driver_history SET unassigned_at = ?, reason = COALESCE(reason, ?) WHERE trip_id = ? AND driver_id = ? AND unassigned_at IS NULL')
-      .run(now, reason, tripId, driverId);
-    this.db
-      .prepare("UPDATE alerts SET resolved_at = ? WHERE type = 'location_disabled' AND driver_id = ? AND trip_id = ? AND resolved_at IS NULL")
-      .run(now, driverId, tripId);
-  }
-
-  /** Статус рейса. «Прибыл» / «Завершён» / «Отменён» закрывают рейс: передача прекращается, водитель отвязывается (п. 4.2.2) */
+  /** Статус рейса. «Прибыл» / «Завершён» / «Отменён» закрывают рейс: передача прекращается (п. 4.2.2) */
   setTripStatus(tripId: number, status: TripStatus, by: string): TripRow {
     const now = this.now().toISOString();
     return this.db.transaction(() => {
       const trip = this.getTrip(tripId);
+      if (trip.status === status) return trip;
       const closing = !ACTIVE_TRIP_STATUSES.includes(status as any);
-      if (closing && trip.driver_id) {
-        this.closeAssignment(trip.id, trip.driver_id, now, `Рейс закрыт (${status})`);
+      try {
+        this.db
+          .prepare(`UPDATE trips SET status = ?, closed_at = ?,
+                    departed_at = CASE WHEN ? = 'in_transit' THEN COALESCE(departed_at, ?) ELSE departed_at END,
+                    departed_by = CASE WHEN ? = 'in_transit' THEN COALESCE(departed_by, ?) ELSE departed_by END WHERE id = ?`)
+          .run(status, closing ? (trip.closed_at ?? now) : null, status, now, status, by, tripId);
+      } catch (e) {
+        if (String(e).includes('UNIQUE')) throw new AppError(409, 'VEHICLE_BUSY', `Машина ${trip.vehicle_plate} уже в пути по другому рейсу — сначала закройте его`);
+        throw e;
       }
-      this.db
-        .prepare('UPDATE trips SET status = ?, closed_at = ?, driver_id = CASE WHEN ? THEN NULL ELSE driver_id END WHERE id = ?')
-        .run(status, closing ? (trip.closed_at ?? now) : null, closing ? 1 : 0, tripId);
+      if (closing) {
+        this.db.prepare("UPDATE alerts SET resolved_at = ? WHERE type IN ('location_disabled','no_signal') AND trip_id = ? AND resolved_at IS NULL").run(now, tripId);
+      }
+      const arrivedNow = (status === 'arrived' || status === 'completed') && trip.status !== 'arrived' && trip.status !== 'completed';
+      if (arrivedNow) this.notifyClients(this.getTrip(tripId), 'arrived', null);
       return this.getTrip(tripId);
     })();
-  }
-
-  driverHistory(tripId: number) {
-    return this.db
-      .prepare('SELECT h.*, d.full_name, d.phone FROM trip_driver_history h JOIN drivers d ON d.id = h.driver_id WHERE h.trip_id = ? ORDER BY h.assigned_at')
-      .all(tripId);
   }
 
   // ---------- Приём точек ----------
@@ -307,7 +326,7 @@ export class Service {
     if (existing) return { point: existing, duplicate: true };
 
     const tripId = this.tripForRecordedAt(driverId, recordedAt, p.tripId);
-    if (!tripId) throw new AppError(409, 'NO_ACTIVE_TRIP', 'Водитель не привязан к рейсу — координаты не принимаются');
+    if (!tripId) throw new AppError(409, 'NO_ACTIVE_TRIP', 'Для машины водителя нет рейса «в пути» — координаты не принимаются');
 
     const slot = slotForRecordedAt(recordedAt, this.cfg.slotHoursBishkek, this.cfg.noDataAfterMinutes);
     if (slot) {
@@ -326,15 +345,25 @@ export class Service {
     return { point: this.getPoint(Number(r.lastInsertRowid)), duplicate: false };
   }
 
+  /**
+   * Рейс, к которому относится точка: рейс машины водителя, который был «в пути» в момент фиксации.
+   * Точка из офлайн-очереди приходит позже, но с исходным временем фиксации.
+   */
   private tripForRecordedAt(driverId: number, recordedAt: Date, hintTripId?: number): number | null {
     const at = recordedAt.toISOString();
-    const rows = this.db
-      .prepare(`SELECT h.trip_id FROM trip_driver_history h JOIN trips t ON t.id = h.trip_id
-                WHERE h.driver_id = ? AND h.assigned_at <= ? AND (h.unassigned_at IS NULL OR h.unassigned_at >= ?)
-                ORDER BY h.assigned_at DESC`)
-      .all(driverId, at, at) as { trip_id: number }[];
-    if (hintTripId) return rows.some((r) => r.trip_id === hintTripId) ? hintTripId : null;
-    return rows[0]?.trip_id ?? null;
+    const plate = this.plateOf(driverId);
+    const window = "departed_at IS NOT NULL AND departed_at <= ? AND (closed_at IS NULL OR closed_at >= ?) AND status <> 'cancelled'";
+    if (hintTripId) {
+      // Рейс из очереди телефона: подходит, если это машина водителя или водитель уже слал точки по этому рейсу (пересел в пути)
+      const ok = this.db
+        .prepare(`SELECT id FROM trips WHERE id = ? AND ${window}
+                  AND (vehicle_plate = ? OR EXISTS (SELECT 1 FROM track_points tp WHERE tp.trip_id = trips.id AND tp.driver_id = ?))`)
+        .get(hintTripId, at, at, plate, driverId);
+      if (ok) return hintTripId;
+    }
+    if (!plate) return null;
+    const row = this.db.prepare(`SELECT id FROM trips WHERE vehicle_plate = ? AND ${window} ORDER BY departed_at DESC LIMIT 1`).get(plate, at, at) as { id: number } | undefined;
+    return row?.id ?? null;
   }
 
   getPoint(id: number): PointRow {
@@ -424,13 +453,15 @@ export class Service {
   /** Машины онлайн: активные рейсы с последней точкой трека */
   liveTrips() {
     return this.db
-      .prepare(`SELECT t.id AS trip_id, t.number, t.route, t.vehicle, d.id AS driver_id, d.full_name AS driver_name, d.phone AS driver_phone,
-                d.location_permission, d.location_services_enabled, c.phrase AS current_checkpoint,
+      .prepare(`SELECT t.id AS trip_id, t.number, t.route, t.vehicle_plate, t.departed_at, c.phrase AS current_checkpoint,
+                (SELECT GROUP_CONCAT(d.full_name, ', ') FROM drivers d WHERE d.vehicle_plate = t.vehicle_plate AND d.active = 1) AS driver_names,
+                sd.full_name AS driver_name, sd.phone AS driver_phone, sd.location_permission, sd.location_services_enabled,
                 tp.lat, tp.lon, tp.accuracy_m, tp.speed_kmh, tp.recorded_at, tp.battery_pct
-                FROM trips t JOIN drivers d ON d.id = t.driver_id
+                FROM trips t
                 LEFT JOIN checkpoints c ON c.id = t.current_checkpoint_id
                 LEFT JOIN track_points tp ON tp.id = (SELECT id FROM track_points WHERE trip_id = t.id ORDER BY recorded_at DESC LIMIT 1)
-                WHERE t.status IN ('planned','in_transit')
+                LEFT JOIN drivers sd ON sd.id = COALESCE(tp.driver_id, (SELECT id FROM drivers WHERE vehicle_plate = t.vehicle_plate AND active = 1 ORDER BY id LIMIT 1))
+                WHERE t.status = 'in_transit'
                 ORDER BY t.number`)
       .all();
   }
@@ -451,7 +482,7 @@ export class Service {
     if (f.slotAt) { where.push('p.slot_at = ?'); args.push(f.slotAt); }
     if (f.tripId) { where.push('p.trip_id = ?'); args.push(f.tripId); }
     return this.db
-      .prepare(`SELECT p.*, t.number AS trip_number, t.route, t.vehicle, t.route_code, d.full_name AS driver_name, d.phone AS driver_phone,
+      .prepare(`SELECT p.*, t.number AS trip_number, t.route, t.vehicle_plate, t.route_code, d.full_name AS driver_name, d.phone AS driver_phone,
                 sc.phrase AS suggested_checkpoint, c.phrase AS checkpoint
                 FROM location_points p JOIN trips t ON t.id = p.trip_id JOIN drivers d ON d.id = p.driver_id
                 LEFT JOIN checkpoints sc ON sc.id = p.suggested_checkpoint_id LEFT JOIN checkpoints c ON c.id = p.checkpoint_id
@@ -462,7 +493,7 @@ export class Service {
 
   /**
    * Подтверждение точки (п. 4.4). Логист выбирает чекпоинт (по умолчанию — подсказка) и может поправить текст.
-   * После подтверждения статус уходит в 1С по рейсу, клиенты получают push.
+   * После подтверждения местоположение сразу видно клиенту под всеми накладными рейса, клиенты получают push.
    */
   confirmPoint(id: number, by: string, edit: { checkpointId?: number | null; text?: string | null } = {}): PointRow {
     const now = this.now();
@@ -486,11 +517,17 @@ export class Service {
         .run(cp?.id ?? null, text, by, now.toISOString(), id);
 
       const current = getCheckpoint(this.db, trip.current_checkpoint_id);
+      const advanced = !!cp && (!current || cp.seq > current.seq);
       if (cp && (!current || cp.seq >= current.seq)) {
         this.db.prepare('UPDATE trips SET current_checkpoint_id = ? WHERE id = ?').run(cp.id, trip.id);
       }
       const point = this.getPoint(id);
-      this.emitConfirmed(point, this.getTrip(trip.id));
+      // Push клиенту — только когда груз прошёл новый чекпоинт, а не на каждую точку
+      if (advanced) {
+        this.recalcEta(trip.id);
+        const updated = this.getTrip(trip.id);
+        this.notifyClients(updated, this.isDelayed(updated) ? 'delay' : 'checkpoint_passed', point.address_text);
+      }
       return point;
     })();
   }
@@ -534,53 +571,79 @@ export class Service {
     return entered ? nextCheckpointEta(listCheckpoints(this.db, cur.route_code, true), cur, entered) : null;
   }
 
-  private emitConfirmed(p: PointRow, trip: TripRow) {
-    const now = this.now();
-    const waybills = this.tripWaybills(trip.id);
-    const cp = getCheckpoint(this.db, p.checkpoint_id);
-    const next = this.nextFor(trip);
-    const msg: OneCLocationMessage = {
-      type: 'trip_location_confirmed',
-      pointId: p.id,
-      tripExternalId: trip.external_id,
-      tripNumber: trip.number,
-      waybills: waybills.map((w) => w.number),
-      checkpointCode: cp?.code ?? null,
-      locationText: p.address_text!,
-      recordedAt: p.recorded_at,
-      slotAt: p.slot_at,
-      confirmedAt: p.confirmed_at!,
-      confirmedBy: p.confirmed_by!,
-      next: next ? { checkpointCode: next.checkpoint.code, phrase: next.checkpoint.phrase, expectedAt: next.expectedAt?.toISOString() ?? null } : null,
-    };
-    enqueue(this.db, 'onec', msg, now);
+  // ---------- Срок прибытия ----------
 
-    const updatedAt = formatBishkek(new Date(p.slot_at ?? p.recorded_at));
+  /** Срок по нормативам: дата прохождения текущего чекпоинта + «дней до пункта назначения» */
+  private recalcEta(tripId: number) {
+    const trip = this.getTrip(tripId);
+    const cur = getCheckpoint(this.db, trip.current_checkpoint_id);
+    if (!cur) return;
+    const entered = this.checkpointEnteredAt(trip.id, cur.id);
+    const days = daysToDestination(listCheckpoints(this.db, cur.route_code, true), cur);
+    const eta = entered && days !== null ? new Date(entered.getTime() + days * 86400_000).toISOString() : null;
+    this.db.prepare('UPDATE trips SET eta_auto = ? WHERE id = ?').run(eta, tripId);
+  }
+
+  /** Действующий срок прибытия: ручной от логиста важнее расчётного */
+  etaFor(trip: TripRow): { at: Date; manual: boolean; reason: string | null } | null {
+    if (trip.eta_manual) return { at: new Date(trip.eta_manual), manual: true, reason: trip.eta_manual_reason };
+    if (trip.eta_auto) return { at: new Date(trip.eta_auto), manual: false, reason: null };
+    return null;
+  }
+
+  /** Задержка: новый срок позже ранее сообщённого клиенту больше чем на 12 часов */
+  private isDelayed(trip: TripRow): boolean {
+    const eta = this.etaFor(trip);
+    return !!eta && !!trip.eta_notified && eta.at.getTime() - new Date(trip.eta_notified).getTime() > 12 * 3600_000;
+  }
+
+  /** Логист вручную задаёт срок прибытия рейса (null — вернуть расчётный) */
+  setManualEta(tripId: number, date: string | null, reason: string | null, by: string): TripRow {
+    return this.db.transaction(() => {
+      this.getTrip(tripId);
+      // Дата без времени — считаем прибытие к концу рабочего дня по Бишкеку (18:00 = 12:00 UTC)
+      const at = date ? new Date(/^\d{4}-\d{2}-\d{2}$/.test(date) ? `${date}T12:00:00Z` : date) : null;
+      if (at && Number.isNaN(at.getTime())) throw new AppError(400, 'BAD_DATE', 'Неверная дата');
+      this.db.prepare('UPDATE trips SET eta_manual = ?, eta_manual_reason = ? WHERE id = ?').run(at?.toISOString() ?? null, at ? (reason ?? `Изменено: ${by}`) : null, tripId);
+      const trip = this.getTrip(tripId);
+      if (this.isDelayed(trip)) this.notifyClients(trip, 'delay', null);
+      return trip;
+    })();
+  }
+
+  private etaView(trip: TripRow) {
+    const eta = this.etaFor(trip);
+    if (!eta) return null;
+    const daysLeft = Math.max(0, Math.ceil((eta.at.getTime() - this.now().getTime()) / 86400_000));
+    return { date: formatBishkek(eta.at).split(',')[0], daysLeft, manual: eta.manual };
+  }
+
+  /** Push клиентам всех накладных рейса (через бэкенд приложения Red Express) */
+  private notifyClients(trip: TripRow, event: ClientNotifyMessage['event'], locationText: string | null) {
+    const now = this.now();
+    const eta = event === 'arrived' ? null : this.etaView(trip);
+    const etaText = eta ? `Ожидаемое прибытие: ${eta.date} (примерно ${eta.daysLeft} дн.).` : '';
     const disabled = new Set(
       (this.db.prepare('SELECT client_id FROM client_push_settings WHERE enabled = 0').all() as { client_id: string }[]).map((r) => r.client_id),
     );
-    for (const w of waybills) {
+    for (const w of this.tripWaybills(trip.id)) {
       if (!w.client_id || disabled.has(w.client_id)) continue;
+      const title = { checkpoint_passed: `Груз по накладной №${w.number}`, delay: `Задержка: накладная №${w.number}`, arrived: `Груз по накладной №${w.number} прибыл` }[event];
+      const body = {
+        checkpoint_passed: `${locationText}. ${etaText}`.trim(),
+        delay: `Срок прибытия перенесён. ${etaText}`.trim(),
+        arrived: 'Груз прибыл на склад.',
+      }[event];
       const n: ClientNotifyMessage = {
-        type: 'waybill_location_updated',
-        clientId: w.client_id,
-        waybillNumber: w.number,
-        title: `Накладная ${w.number}`,
-        body: `Текущее местоположение: ${p.address_text}`,
-        locationText: p.address_text!,
-        updatedAt,
+        type: 'waybill_event', event, clientId: w.client_id, waybillNumber: w.number, title, body,
+        locationText, eta, deepLink: { screen: 'trip', waybillNumber: w.number }, createdAt: now.toISOString(),
       };
       enqueue(this.db, 'client_notify', n, now);
     }
-  }
-
-  // ---------- Для 1С ----------
-
-  /** Подтверждённые местоположения после указанного id — для режима, когда 1С сама опрашивает сервер */
-  confirmedUpdatesSince(afterOutboxId: number, limit = 200) {
-    return (this.db
-      .prepare("SELECT id, payload, created_at FROM outbox WHERE kind = 'onec' AND id > ? ORDER BY id LIMIT ?")
-      .all(afterOutboxId, limit) as { id: number; payload: string; created_at: string }[]).map((r) => ({ id: r.id, ...JSON.parse(r.payload) }));
+    if (event !== 'arrived') {
+      const e = this.etaFor(trip);
+      if (e) this.db.prepare('UPDATE trips SET eta_notified = ? WHERE id = ?').run(e.at.toISOString(), trip.id);
+    }
   }
 
   // ---------- Для клиента ----------
@@ -592,7 +655,7 @@ export class Service {
   waybillLocation(waybillNumber: string) {
     const w = this.db.prepare('SELECT number, trip_id FROM waybills WHERE number = ?').get(waybillNumber) as { number: string; trip_id: number | null } | undefined;
     if (!w) throw new AppError(404, 'WAYBILL_NOT_FOUND', 'Накладная не найдена');
-    if (!w.trip_id) return { waybill: w.number, trip: null, current: null, next: null, history: [] };
+    if (!w.trip_id) return { waybill: w.number, trip: null, current: null, next: null, eta: null, history: [] };
     const trip = this.getTrip(w.trip_id);
     const points = this.db
       .prepare("SELECT address_text, recorded_at, slot_at, lat, lon, checkpoint_id FROM location_points WHERE trip_id = ? AND status = 'confirmed' ORDER BY recorded_at DESC")
@@ -609,6 +672,7 @@ export class Service {
       trip: { number: trip.number, route: trip.route, status: trip.status },
       current: points[0] ? item(points[0]) : null,
       next: next ? { text: next.checkpoint.phrase, expectedAt: next.expectedAt ? formatBishkek(next.expectedAt).split(',')[0] : null } : null,
+      eta: trip.status === 'arrived' || trip.status === 'completed' ? null : this.etaView(trip),
       history: points.map(item),
     };
   }
@@ -650,6 +714,22 @@ export class Service {
                 GROUP BY d.id, t.id ORDER BY missed_slots DESC`)
       .all(from, to);
   }
+}
+
+/** SQL: id текущего рейса машины — «в пути», иначе ближайший запланированный */
+const CURRENT_TRIP_SQL = (plateExpr: string) =>
+  `(SELECT id FROM trips WHERE vehicle_plate = ${plateExpr} AND status IN ('planned','in_transit')
+    ORDER BY status = 'in_transit' DESC, departure_date IS NULL, departure_date, id LIMIT 1)`;
+
+/**
+ * Госномер в одном виде: без пробелов и дефисов, заглавными, кириллические буквы-двойники
+ * заменены латинскими («01 KG 123 ABC» → «01KG123ABC», «А 123 ВС» → «A123BC»).
+ */
+export function normalizePlate(plate: string | null | undefined): string | null {
+  if (!plate) return null;
+  const twins: Record<string, string> = { А: 'A', В: 'B', Е: 'E', К: 'K', М: 'M', Н: 'H', О: 'O', Р: 'P', С: 'C', Т: 'T', У: 'Y', Х: 'X' };
+  const s = plate.toUpperCase().replace(/[\s\-_.]/g, '').replace(/[АВЕКМНОРСТУХ]/g, (c) => twins[c]);
+  return s || null;
 }
 
 export function normalizePhone(phone: string): string {

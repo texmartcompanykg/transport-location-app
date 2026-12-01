@@ -8,7 +8,7 @@ import { Scheduler } from './scheduler.js';
 import { seedDraftCheckpoints } from './checkpoints.js';
 
 const cfg = loadConfig();
-if (!cfg.integrationApiKey) console.warn('INTEGRATION_API_KEY не задан: API для 1С и клиентского приложения закрыт');
+if (!cfg.integrationApiKey) console.warn('INTEGRATION_API_KEY не задан: API для клиентского приложения закрыт');
 
 const db = openDb(cfg.dbPath);
 seedDraftCheckpoints(db);
@@ -19,7 +19,7 @@ const app = buildApp(svc, { logger: true });
 
 const scheduler = new Scheduler(
   svc,
-  new HttpSender({ onecUrl: cfg.onec.url, onecUser: cfg.onec.user, onecPassword: cfg.onec.password, clientWebhookUrl: cfg.clientNotify.webhookUrl, clientWebhookKey: cfg.clientNotify.apiKey }),
+  new HttpSender({ clientWebhookUrl: cfg.clientNotify.webhookUrl, clientWebhookKey: cfg.clientNotify.apiKey }),
   new ExpoDriverPusher(cfg.expoAccessToken),
   (msg, err) => app.log.error({ err }, msg),
 );

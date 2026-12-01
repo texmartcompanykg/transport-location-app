@@ -47,13 +47,16 @@ export interface Trip {
   number: string;
   route: string;
   departureDate: string | null;
-  vehicle: string | null;
+  vehiclePlate: string;
   status: string;
 }
 
 export interface Me {
-  driver: { id: number; fullName: string; phone: string };
+  driver: { id: number; fullName: string; phone: string; vehiclePlate: string | null };
+  /** Рейс «в пути», найденный сервером по госномеру машины; только для него идёт передача */
   trip: Trip | null;
+  /** Запланированный рейс машины — водитель нажимает «Начать рейс» при выезде */
+  plannedTrip: Trip | null;
   tracking: { enabled: boolean; intervalMinutes: number };
   schedule: Schedule & { previousSlot: string; nextSlot: string };
   serverTime: string;
@@ -64,6 +67,7 @@ export const api = {
     request<{ token: string; driver: Me['driver'] }>('POST', '/api/driver/login', { phone, password }, false),
   logout: () => request('POST', '/api/driver/logout'),
   me: () => request<Me>('GET', '/api/driver/me'),
+  startTrip: () => request<Trip>('POST', '/api/driver/trip/start'),
   pushToken: (token: string, platform: 'android' | 'ios') => request('POST', '/api/driver/push-token', { token, platform }),
   locationStatus: (permission: 'always' | 'when_in_use' | 'denied' | 'unknown', servicesEnabled: boolean) =>
     request('POST', '/api/driver/location-status', { permission, servicesEnabled }),

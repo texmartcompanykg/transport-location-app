@@ -7,12 +7,14 @@ export type DB = Database.Database;
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS drivers (
   id INTEGER PRIMARY KEY,
-  external_id TEXT UNIQUE,            -- код водителя в 1С
   phone TEXT NOT NULL UNIQUE,
   full_name TEXT NOT NULL,
   -- признак роли (п. 4.1.1): sprinter — забор груза, international — международный рейс
   role TEXT NOT NULL DEFAULT 'international' CHECK (role IN ('sprinter','international')),
   password_hash TEXT NOT NULL,
+  -- госномер машины, на которой водитель сейчас едет (задаёт логист). По нему сервер находит рейс.
+  -- У сменщиков один госномер; замена водителя в пути = смена госномера в учётной записи.
+  vehicle_plate TEXT,
   active INTEGER NOT NULL DEFAULT 1,
   push_token TEXT,
   push_platform TEXT,
@@ -21,6 +23,7 @@ CREATE TABLE IF NOT EXISTS drivers (
   location_status_at TEXT,
   created_at TEXT NOT NULL
 );
+CREATE INDEX IF NOT EXISTS drivers_plate ON drivers(vehicle_plate);
 
 CREATE TABLE IF NOT EXISTS logists (
   id INTEGER PRIMARY KEY,
@@ -38,13 +41,12 @@ CREATE TABLE IF NOT EXISTS sessions (
   expires_at TEXT NOT NULL
 );
 
--- Справочник чекпоинтов по маршрутам. Клиенту и в 1С уходит общая фраза чекпоинта,
--- а не точный адрес (так сейчас работает ручная система в 1С).
+-- Справочник чекпоинтов по маршрутам. Клиенту уходит общая фраза чекпоинта, а не точный адрес.
 CREATE TABLE IF NOT EXISTS checkpoints (
   id INTEGER PRIMARY KEY,
   route_code TEXT NOT NULL,
   seq INTEGER NOT NULL,               -- порядок прохождения
-  code TEXT NOT NULL,                 -- код для 1С
+  code TEXT NOT NULL,                 -- код чекпоинта
   phrase TEXT NOT NULL,               -- «На границе Кыргызстана с Казахстаном»
   kind TEXT NOT NULL CHECK (kind IN ('city','territory','border','destination')),
   country TEXT,                       -- для territory: страна, как её отдаёт геокодер (Казахстан)
@@ -57,32 +59,25 @@ CREATE TABLE IF NOT EXISTS checkpoints (
 
 CREATE TABLE IF NOT EXISTS trips (
   id INTEGER PRIMARY KEY,
-  external_id TEXT UNIQUE,            -- ID рейса в 1С
-  number TEXT NOT NULL,
+  number TEXT NOT NULL UNIQUE,
   route TEXT NOT NULL,
-  departure_date TEXT,
-  vehicle TEXT,
+  departure_date TEXT,                -- плановая дата выезда
+  vehicle_plate TEXT NOT NULL,        -- госномер машины: по нему рейс находит приложение водителя
   route_code TEXT,                    -- шаблон маршрута с чекпоинтами, напр. BISHKEK-MOSCOW
   current_checkpoint_id INTEGER REFERENCES checkpoints(id),
+  eta_auto TEXT,                      -- срок прибытия по нормативам чекпоинтов
+  eta_manual TEXT,                    -- срок, установленный логистом вручную (имеет приоритет)
+  eta_manual_reason TEXT,
+  eta_notified TEXT,                  -- срок, который последним сообщили клиентам (для push «задержка»)
   status TEXT NOT NULL DEFAULT 'planned' CHECK (status IN ('planned','in_transit','arrived','completed','cancelled')),
-  driver_id INTEGER REFERENCES drivers(id),
-  driver_assigned_at TEXT,
+  departed_at TEXT,                   -- фактический выезд: с этого момента принимаются координаты
+  departed_by TEXT,
   closed_at TEXT,
   created_at TEXT NOT NULL
 );
--- Один водитель — только один активный рейс (п. 4.2.3)
-CREATE UNIQUE INDEX IF NOT EXISTS trips_one_active_per_driver
-  ON trips(driver_id) WHERE driver_id IS NOT NULL AND status IN ('planned','in_transit');
-
-CREATE TABLE IF NOT EXISTS trip_driver_history (
-  id INTEGER PRIMARY KEY,
-  trip_id INTEGER NOT NULL REFERENCES trips(id) ON DELETE CASCADE,
-  driver_id INTEGER NOT NULL REFERENCES drivers(id),
-  assigned_at TEXT NOT NULL,
-  unassigned_at TEXT,
-  assigned_by TEXT,
-  reason TEXT
-);
+-- Одна машина — только один рейс «в пути». Запланированных рейсов на машину может быть несколько.
+CREATE UNIQUE INDEX IF NOT EXISTS trips_one_in_transit_per_plate ON trips(vehicle_plate) WHERE status = 'in_transit';
+CREATE INDEX IF NOT EXISTS trips_plate ON trips(vehicle_plate, status);
 
 CREATE TABLE IF NOT EXISTS waybills (
   id INTEGER PRIMARY KEY,
@@ -131,10 +126,10 @@ CREATE TABLE IF NOT EXISTS alerts (
 );
 CREATE UNIQUE INDEX IF NOT EXISTS alerts_no_data_once ON alerts(trip_id, slot_at) WHERE type = 'no_data';
 
--- Очередь исходящих сообщений с повторами: kind = onec (статус в 1С) | client_notify (push клиенту)
+-- Очередь исходящих сообщений с повторами: client_notify (push клиенту через бэкенд приложения Red Express)
 CREATE TABLE IF NOT EXISTS outbox (
   id INTEGER PRIMARY KEY,
-  kind TEXT NOT NULL CHECK (kind IN ('onec','client_notify')),
+  kind TEXT NOT NULL CHECK (kind IN ('client_notify')),
   payload TEXT NOT NULL,
   attempts INTEGER NOT NULL DEFAULT 0,
   last_error TEXT,

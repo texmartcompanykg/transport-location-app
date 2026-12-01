@@ -11,7 +11,7 @@ import { flushTrack, startTracking, stopTracking } from './tracking';
 /**
  * Один «цикл» работы в фоне. Его запускают: периодическая фоновая задача (раз в ~15 минут),
  * push от сервера в момент среза, открытие приложения. Цикл:
- * 1) обновляет рейс с сервера (если нет связи — берёт сохранённый);
+ * 1) запрашивает у сервера рейс по госномеру машины (если нет связи — берёт сохранённый);
  * 2) сообщает серверу состояние геолокации (для уведомления логисту);
  * 3) если наступил срез и точка не снята — снимает координаты и кладёт в очередь;
  * 4) отправляет очередь.
@@ -25,6 +25,8 @@ export type LocationHealth = { permission: 'always' | 'when_in_use' | 'denied' |
 
 export interface LocalState {
   trip: Trip | null;
+  plannedTrip: Trip | null;
+  vehiclePlate: string | null;
   tracking: { enabled: boolean; intervalMinutes: number };
   schedule: Schedule;
   lastCapturedSlot: string | null;
@@ -33,7 +35,7 @@ export interface LocalState {
   lastError: string | null;
 }
 
-const EMPTY: LocalState = { trip: null, tracking: { enabled: true, intervalMinutes: 5 }, schedule: DEFAULT_SCHEDULE, lastCapturedSlot: null, lastSentAt: null, lastReportedHealth: null, lastError: null };
+const EMPTY: LocalState = { trip: null, plannedTrip: null, vehiclePlate: null, tracking: { enabled: true, intervalMinutes: 5 }, schedule: DEFAULT_SCHEDULE, lastCapturedSlot: null, lastSentAt: null, lastReportedHealth: null, lastError: null };
 
 export async function readState(): Promise<LocalState> {
   try {
@@ -64,10 +66,12 @@ export async function getLocationHealth(): Promise<LocationHealth> {
   return { permission: 'unknown', servicesEnabled };
 }
 
-/** Применяет ответ /me: рейс и расписание. Если рейса нет — передача не ведётся (п. 5). */
+/** Применяет ответ /me: госномер, рейс машины и расписание. Если рейса «в пути» нет — передача не ведётся. */
 export async function applyMe(me: Me): Promise<LocalState> {
   return patchState({
     trip: me.trip,
+    plannedTrip: me.plannedTrip ?? null,
+    vehiclePlate: me.driver.vehiclePlate ?? null,
     tracking: me.tracking ?? EMPTY.tracking,
     schedule: { slotHoursBishkek: me.schedule.slotHoursBishkek, windowMinutes: me.schedule.windowMinutes },
   });

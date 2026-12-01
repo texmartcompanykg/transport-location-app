@@ -10,7 +10,7 @@ let selectedPointId = null;
 function sessionStorageGet(k) { try { return sessionStorage.getItem(k); } catch { return null; } }
 function sessionStorageSet(k, v) { try { v === null ? sessionStorage.removeItem(k) : sessionStorage.setItem(k, v); } catch { /* ignore */ } }
 
-/** Создание элементов без innerHTML, чтобы данные из 1С/приложения не исполнялись как разметка */
+/** Создание элементов без innerHTML, чтобы введённые данные не исполнялись как разметка */
 function h(tag, attrs = {}, ...children) {
   const el = document.createElement(tag);
   for (const [k, v] of Object.entries(attrs || {})) {
@@ -141,7 +141,7 @@ function renderPoints(points) {
       if (c) text.value = c.phrase;
     });
     const tr = h('tr', { 'data-id': p.id, onclick: () => focusPoint(p) },
-      h('td', {}, h('div', {}, h('b', {}, p.trip_number)), h('div', { class: 'muted' }, p.route), h('div', { class: 'muted' }, p.vehicle || '')),
+      h('td', {}, h('div', {}, h('b', {}, p.trip_number)), h('div', { class: 'muted' }, p.route), h('div', { class: 'muted' }, p.vehicle_plate || '')),
       h('td', {}, p.driver_name, h('div', { class: 'muted' }, p.driver_phone)),
       h('td', {},
         h('div', {}, bishkek(p.recorded_at)),
@@ -157,7 +157,7 @@ function renderPoints(points) {
           pending && h('button', { onclick: guard(async (e) => {
             e.stopPropagation();
             await api('POST', `/api/admin/points/${p.id}/confirm`, { checkpointId: sel.value ? Number(sel.value) : null, text: text.value });
-            toast('Подтверждено и отправлено в 1С');
+            toast('Подтверждено: местоположение видно клиенту');
             loadPoints();
           }) }, 'Подтвердить'),
           pending && h('button', { class: 'secondary', onclick: guard(async (e) => {
@@ -227,14 +227,14 @@ const loadLive = guard(async () => {
   $('#liveTable').replaceChildren(
     h('thead', {}, h('tr', {}, ...['Рейс', 'Водитель', 'Последнее местоположение', ''].map((x) => h('th', {}, x)))),
     h('tbody', {}, trips.length ? trips.map((t) => h('tr', { 'data-trip': t.trip_id, class: liveTripId === t.trip_id ? 'selected' : '' },
-      h('td', {}, h('b', {}, t.number), h('div', { class: 'muted' }, t.route), h('div', { class: 'muted' }, t.vehicle || '')),
-      h('td', {}, t.driver_name, h('div', { class: 'muted' }, t.driver_phone),
+      h('td', {}, h('b', {}, t.number), h('div', { class: 'muted' }, t.route), h('div', { class: 'muted' }, t.vehicle_plate)),
+      h('td', {}, t.driver_name || t.driver_names || '—', h('div', { class: 'muted' }, t.driver_phone || ''),
         (t.location_permission && (t.location_permission !== 'always' || !t.location_services_enabled)) && h('div', { class: 'warn' }, 'геолокация выключена')),
       h('td', {}, h('b', { style: `color:${color(t)}` }, ago(t.recorded_at)),
         t.recorded_at && h('div', { class: 'muted' }, `${bishkek(t.recorded_at)} · ${t.speed_kmh != null ? Math.round(t.speed_kmh) + ' км/ч' : ''} · батарея ${t.battery_pct ?? '—'}%`),
         t.current_checkpoint && h('div', { class: 'muted' }, `чекпоинт: ${t.current_checkpoint}`)),
       h('td', {}, t.lat != null && h('button', { class: 'secondary', onclick: () => showTrack(t) }, 'Трек'))))
-      : h('tr', {}, h('td', { colspan: 4, class: 'muted' }, 'Нет активных рейсов с водителем'))),
+      : h('tr', {}, h('td', { colspan: 4, class: 'muted' }, 'Нет рейсов «в пути»'))),
   );
 });
 const showTrack = guard(async (t) => {
@@ -273,54 +273,91 @@ $('#settingsForm').addEventListener('submit', guard(async (e) => {
 
 // ---------- рейсы ----------
 const loadTrips = guard(async () => {
-  const [trips, drivers] = await Promise.all([api('GET', `/api/admin/trips?active=${$('#activeOnly').checked ? 1 : 0}`), api('GET', '/api/admin/drivers')]);
-  const free = drivers.filter((d) => d.role === 'international' && d.active);
+  const trips = await api('GET', `/api/admin/trips?active=${$('#activeOnly').checked ? 1 : 0}`);
   $('#tripsTable').replaceChildren(
-    h('thead', {}, h('tr', {}, ...['Рейс', 'Выезд / машина', 'Статус', 'Водитель', 'Последний чекпоинт', ''].map((t) => h('th', {}, t)))),
+    h('thead', {}, h('tr', {}, ...['Рейс', 'Машина / выезд', 'Статус', 'Водители машины', 'Последний чекпоинт', 'Срок прибытия', ''].map((t) => h('th', {}, t)))),
     h('tbody', {}, trips.map((t) => {
       const active = t.status === 'planned' || t.status === 'in_transit';
-      const sel = h('select', { disabled: !active }, h('option', { value: '' }, '— не привязан —'),
-        ...free.filter((d) => !d.trip_id || d.trip_id === t.id).map((d) => h('option', { value: d.id }, `${d.full_name} ${d.phone}`)));
-      sel.value = t.driver_id || '';
-      sel.addEventListener('change', guard(async () => {
-        const reason = t.driver_id && sel.value ? prompt('Причина замены водителя', 'Замена в пути') : undefined;
-        await api('POST', `/api/admin/trips/${t.id}/driver`, { driverId: sel.value ? Number(sel.value) : null, reason: reason || undefined });
-        toast(sel.value ? 'Водитель привязан — передача координат началась' : 'Водитель отвязан');
-        loadTrips();
-      }));
       const st = h('select', {}, ...Object.entries(TRIP_STATUS).map(([v, l]) => h('option', { value: v }, l)));
       st.value = t.status;
       st.addEventListener('change', guard(async () => {
-        if (!['planned', 'in_transit'].includes(st.value) && !confirm('Закрыть рейс? Передача координат прекратится, водитель будет отвязан.')) { st.value = t.status; return; }
-        await api('POST', `/api/admin/trips/${t.id}/status`, { status: st.value });
-        loadTrips();
+        if (!['planned', 'in_transit'].includes(st.value) && !confirm('Закрыть рейс? Передача координат прекратится.')) { st.value = t.status; return; }
+        try {
+          await api('POST', `/api/admin/trips/${t.id}/status`, { status: st.value });
+        } finally { loadTrips(); }
+        if (st.value === 'in_transit') toast('Рейс в пути — приложения водителей этой машины начали передачу');
       }));
       return h('tr', {},
         h('td', {}, h('b', {}, t.number), h('div', { class: 'muted' }, t.route), h('div', { class: 'muted' }, `накладных: ${t.waybill_count}`)),
-        h('td', {}, t.departure_date || '—', h('div', { class: 'muted' }, t.vehicle || '')),
-        h('td', {}, st),
-        h('td', {}, sel),
-        h('td', {}, t.current_checkpoint || '—', h('div', { class: 'muted' }, `последняя точка: ${bishkek(t.last_point_at)}`)),
+        h('td', {}, h('b', {}, t.vehicle_plate), h('div', { class: 'muted' }, t.departed_at ? `выехал ${bishkek(t.departed_at)}` : `план: ${t.departure_date || '—'}`)),
+        h('td', {}, st, t.status === 'planned' && h('div', {}, h('button', { class: 'link', onclick: guard(async () => {
+          await api('POST', `/api/admin/trips/${t.id}/status`, { status: 'in_transit' });
+          toast('Рейс в пути — приложения водителей этой машины начали передачу');
+          loadTrips();
+        }) }, 'Выехал'))),
+        h('td', {}, t.driver_names || h('span', { class: 'warn' }, 'нет водителя с этим госномером')),
+        h('td', {}, t.current_checkpoint || '—', h('div', { class: 'muted' }, `последний трек: ${bishkek(t.last_track_at)}`)),
+        h('td', {},
+          (t.eta_manual || t.eta_auto) ? h('div', {}, bishkek(t.eta_manual || t.eta_auto).split(' ')[0]) : '—',
+          h('div', { class: 'muted' }, t.eta_manual ? `вручную${t.eta_manual_reason ? ': ' + t.eta_manual_reason : ''}` : t.eta_auto ? 'по нормативу' : ''),
+          active && h('button', { class: 'link', onclick: guard(async () => {
+            const cur = (t.eta_manual || t.eta_auto || '').slice(0, 10);
+            const date = prompt('Срок прибытия (ГГГГ-ММ-ДД). Пусто — вернуть расчёт по нормативу.', cur);
+            if (date === null) return;
+            const reason = date ? prompt('Причина (увидит только логист)', t.eta_manual_reason || '') : null;
+            await api('POST', `/api/admin/trips/${t.id}/eta`, { date: date || null, reason: reason || null });
+            toast(date ? 'Срок изменён. Если он позже прежнего, клиенты получат уведомление о задержке.' : 'Срок снова считается по нормативу');
+            loadTrips();
+          }) }, 'изменить')),
         h('td', {}, h('button', { class: 'secondary', onclick: () => showTrip(t.id) }, 'Подробнее')));
     })),
   );
 });
 $('#activeOnly').addEventListener('change', loadTrips);
+
+/** Накладные: по одной в строке, «номер код_клиента» (код клиента — как в приложении Red Express) */
+function parseWaybills(text) {
+  return String(text || '').split(/[\n,;]+/).map((s) => s.trim()).filter(Boolean).map((line) => {
+    const [number, clientId] = line.split(/\s+/);
+    return { number, clientId: clientId || null };
+  });
+}
+const waybillsText = (list) => list.map((w) => (w.client_id ? `${w.number} ${w.client_id}` : w.number)).join('\n');
+
+function fillTripForm(trip, waybills) {
+  const f = $('#tripForm');
+  f.id.value = trip ? trip.id : '';
+  f.number.value = trip ? trip.number : '';
+  f.route.value = trip ? trip.route : 'Бишкек — Москва';
+  f.departureDate.value = trip?.departure_date || '';
+  f.vehiclePlate.value = trip ? trip.vehicle_plate : '';
+  f.routeCode.value = trip?.route_code || 'BISHKEK-MOSCOW';
+  f.waybills.value = waybills ? waybillsText(waybills) : '';
+  $('#tripFormBox').open = true;
+  $('#tripFormTitle').textContent = trip ? `Изменить рейс ${trip.number}` : 'Новый рейс';
+  f.scrollIntoView({ behavior: 'smooth' });
+}
+$('#tripFormReset').addEventListener('click', () => fillTripForm(null));
 $('#tripForm').addEventListener('submit', guard(async (e) => {
   e.preventDefault();
   const f = Object.fromEntries(new FormData(e.target));
-  const waybills = String(f.waybills || '').split(',').map((s) => s.trim()).filter(Boolean).map((number) => ({ number }));
-  await api('POST', '/api/admin/trips', { ...f, externalId: f.externalId || null, waybills });
-  e.target.reset();
+  await api('POST', '/api/admin/trips', {
+    id: f.id ? Number(f.id) : null, number: f.number, route: f.route, departureDate: f.departureDate || null,
+    vehiclePlate: f.vehiclePlate, routeCode: f.routeCode.trim().toUpperCase() || null, waybills: parseWaybills(f.waybills),
+  });
+  fillTripForm(null);
+  $('#tripFormBox').open = false;
   toast('Рейс сохранён');
   loadTrips();
 }));
 const showTrip = guard(async (id) => {
   const d = await api('GET', `/api/admin/trips/${id}`);
   $('#tripDetail').replaceChildren(h('div', { class: 'card' },
-    h('h3', {}, `Рейс ${d.trip.number}`),
-    h('p', {}, 'Накладные: ', d.waybills.map((w) => w.number).join(', ') || '—'),
-    h('p', {}, 'Водители: ', d.drivers.map((x) => `${x.full_name} (${bishkek(x.assigned_at)} — ${x.unassigned_at ? bishkek(x.unassigned_at) : 'сейчас'}${x.reason ? ', ' + x.reason : ''})`).join('; ') || '—'),
+    h('h3', {}, `Рейс ${d.trip.number} · ${d.trip.vehicle_plate}`),
+    h('p', {}, 'Накладные: ', d.waybills.map((w) => (w.client_id ? `${w.number} (клиент ${w.client_id})` : w.number)).join(', ') || '—'),
+    h('p', {}, 'Выезд: ', d.trip.departed_at ? `${bishkek(d.trip.departed_at)}, отметил ${d.trip.departed_by}` : 'ещё не выехал'),
+    h('p', {}, 'Водители: ', d.drivers.map((x) => `${x.full_name}${x.on_vehicle ? ' (сейчас на машине)' : ''}${x.first_point_at ? `, трек ${bishkek(x.first_point_at)} — ${bishkek(x.last_point_at)}` : ''}`).join('; ') || '—'),
+    h('button', { class: 'secondary', onclick: () => fillTripForm(d.trip, d.waybills) }, 'Изменить рейс и накладные'),
     h('h4', {}, 'История точек'),
     h('table', {}, h('tbody', {}, d.points.map((p) => h('tr', {},
       h('td', {}, bishkek(p.recorded_at)), h('td', {}, p.address_text || p.address_auto || '—'), h('td', {}, h('span', { class: `status ${p.status}` }, STATUS[p.status]))))))));
@@ -330,13 +367,21 @@ const showTrip = guard(async (id) => {
 const loadDrivers = guard(async () => {
   const drivers = await api('GET', '/api/admin/drivers');
   $('#driversTable').replaceChildren(
-    h('thead', {}, h('tr', {}, ...['Водитель', 'Рейс', 'Геолокация', ''].map((t) => h('th', {}, t)))),
+    h('thead', {}, h('tr', {}, ...['Водитель', 'Госномер машины', 'Рейс', 'Геолокация', ''].map((t) => h('th', {}, t)))),
     h('tbody', {}, drivers.map((d) => {
       const geoOk = d.location_permission === 'always' && d.location_services_enabled === 1;
       return h('tr', {},
         h('td', {}, h('b', {}, d.full_name), h('div', { class: 'muted' }, d.phone), h('div', { class: 'muted' }, d.role === 'international' ? 'международник' : 'спринтер'), !d.active && h('div', { class: 'warn' }, 'отключён')),
-        h('td', {}, d.trip_number || '—'),
-        h('td', {}, d.location_status_at ? h('span', { class: geoOk ? '' : 'warn' }, geoOk ? 'включена, «Всегда»' : `проблема: ${d.location_services_enabled ? '' : 'выключена '}${d.location_permission || ''}`) : h('span', { class: 'muted' }, 'нет данных'),
+        h('td', {}, d.vehicle_plate ? h('b', {}, d.vehicle_plate) : h('span', { class: 'muted' }, 'не указан'),
+          h('div', {}, h('button', { class: 'link', onclick: guard(async () => {
+            const plate = prompt('Госномер машины водителя. По нему приложение найдёт рейс. Пусто — водитель без машины.', d.vehicle_plate || '');
+            if (plate === null) return;
+            await api('PUT', `/api/admin/drivers/${d.id}`, { vehiclePlate: plate.trim() || null });
+            toast(plate.trim() ? 'Госномер сохранён. Приложение водителя подхватит рейс этой машины.' : 'Водитель снят с машины');
+            loadDrivers();
+          }) }, 'изменить'))),
+        h('td', {}, d.trip_number ? `${d.trip_number} (${TRIP_STATUS[d.trip_status] || d.trip_status})` : '—'),
+        h('td', {}, d.location_status_at ? h('span', { class: geoOk ? '' : 'warn' }, geoOk ? 'включена, «Всегда»' : !d.location_services_enabled ? 'выключена на телефоне' : d.location_permission === 'when_in_use' ? 'только «При использовании»' : 'нет разрешения') : h('span', { class: 'muted' }, 'нет данных'),
           h('div', { class: 'muted' }, bishkek(d.location_status_at))),
         h('td', {}, h('div', { class: 'actions' },
           h('button', { class: 'secondary', onclick: guard(async () => {
@@ -352,7 +397,7 @@ const loadDrivers = guard(async () => {
 $('#driverForm').addEventListener('submit', guard(async (e) => {
   e.preventDefault();
   const f = Object.fromEntries(new FormData(e.target));
-  await api('POST', '/api/admin/drivers', { ...f, externalId: f.externalId || null });
+  await api('POST', '/api/admin/drivers', { ...f, vehiclePlate: f.vehiclePlate || null });
   e.target.reset();
   toast('Водитель создан');
   loadDrivers();
@@ -375,7 +420,11 @@ const loadCheckpoints = guard(async () => {
       active: h('input', { type: 'checkbox', checked: c.id ? !!c.active : true }),
     };
     f.kind.value = c.kind || 'territory';
-    return h('tr', {}, h('td', {}, f.seq), h('td', {}, f.code), h('td', {}, f.phrase), h('td', {}, f.kind), h('td', {}, f.country), h('td', {}, f.zones), h('td', {}, f.days), h('td', {}, f.active),
+    // Дней до пункта назначения = сумма «дней до следующего» по оставшимся чекпоинтам маршрута
+    const rest = checkpoints.filter((x) => x.route_code === c.route_code && x.active && x.seq >= (c.seq ?? Infinity)).sort((a, b) => a.seq - b.seq);
+    const toDest = c.id && rest.slice(0, -1).every((x) => x.days_to_next !== null) ? rest.slice(0, -1).reduce((sum, x) => sum + x.days_to_next, 0) : null;
+    return h('tr', {}, h('td', {}, f.seq), h('td', {}, f.code), h('td', {}, f.phrase), h('td', {}, f.kind), h('td', {}, f.country), h('td', {}, f.zones), h('td', {}, f.days),
+      h('td', { class: 'muted' }, toDest === null ? '—' : String(toDest)), h('td', {}, f.active),
       h('td', {}, h('button', { class: 'secondary', onclick: guard(async () => {
         const zones = f.zones.value.split(';').map((s) => s.trim()).filter(Boolean).map((s) => {
           const [lat, lon, radiusKm] = s.split(',').map(Number);
@@ -391,10 +440,10 @@ const loadCheckpoints = guard(async () => {
   };
   const routes = [...new Set([...checkpoints.map((c) => c.route_code), ...extraRoutes])];
   $('#checkpointsTable').replaceChildren(
-    h('thead', {}, h('tr', {}, ...['№', 'Код для 1С', 'Фраза для клиента и 1С', 'Тип', 'Страна', 'Зоны', 'Дней до следующего', 'Акт.', ''].map((t) => h('th', {}, t)))),
-    ...routes.map((r) => h('tbody', {}, h('tr', {}, h('th', { colspan: 9 }, `Маршрут ${r}`)), checkpoints.filter((c) => c.route_code === r).map(row), row({ route_code: r }))),
-    h('tbody', {}, h('tr', {}, h('td', { colspan: 9 }, h('button', { class: 'secondary', onclick: () => {
-      const code = (prompt('Код нового маршрута латиницей, например BISHKEK-SPB. Этот же код 1С передаёт в рейсе (routeCode).') || '').trim().toUpperCase();
+    h('thead', {}, h('tr', {}, ...['№', 'Код', 'Фраза для клиента', 'Тип', 'Страна', 'Зоны', 'Дней до следующего', 'Дней до назначения', 'Акт.', ''].map((t) => h('th', {}, t)))),
+    ...routes.map((r) => h('tbody', {}, h('tr', {}, h('th', { colspan: 10 }, `Маршрут ${r}`)), checkpoints.filter((c) => c.route_code === r).map(row), row({ route_code: r }))),
+    h('tbody', {}, h('tr', {}, h('td', { colspan: 10 }, h('button', { class: 'secondary', onclick: () => {
+      const code = (prompt('Код нового маршрута латиницей, например BISHKEK-SPB. Его нужно указать в рейсе (поле «Маршрут чекпоинтов»).') || '').trim().toUpperCase();
       if (code) { extraRoutes.push(code); loadCheckpoints(); }
     } }, '+ Новый маршрут')))),
   );

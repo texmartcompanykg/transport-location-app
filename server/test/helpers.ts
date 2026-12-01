@@ -18,7 +18,7 @@ export class FakeGeocoder implements Geocoder {
 export class FakeSender implements Sender {
   sent: { kind: string; payload: any }[] = [];
   fail = false;
-  async send(kind: 'onec' | 'client_notify', payload: unknown) {
+  async send(kind: 'client_notify', payload: unknown) {
     if (this.fail) throw new Error('down');
     this.sent.push({ kind, payload });
   }
@@ -54,8 +54,8 @@ export async function setup(overrides: Partial<Config> = {}) {
   const integ = (method: string, url: string, payload?: unknown) =>
     app.inject({ method: method as any, url, payload: payload as any, headers: { 'x-api-key': API_KEY } });
 
-  async function createDriver(phone = '+996700111222', password = 'driverpass') {
-    const r = await admin('POST', '/api/admin/drivers', { phone, fullName: 'Иванов Иван', password });
+  async function createDriver(phone = '+996700111222', vehiclePlate: string | null = '01KG123ABC', password = 'driverpass') {
+    const r = await admin('POST', '/api/admin/drivers', { phone, fullName: 'Иванов Иван', password, vehiclePlate });
     const login = await app.inject({ method: 'POST', url: '/api/driver/login', payload: { phone, password } });
     const token = login.json().token as string;
     const driver = (method: string, url: string, payload?: unknown) =>

@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useState } from 'react';
-import { AppState, Linking, Pressable, RefreshControl, ScrollView, Text, View } from 'react-native';
+import { Alert, AppState, Linking, Pressable, RefreshControl, ScrollView, Text, View } from 'react-native';
+import { api } from '../api';
 import { getLocationHealth, pendingCount, readState, runCycle, type LocalState, type LocationHealth } from '../capture';
 import { formatBishkek, nextSlot } from '../slots';
 import { isTrackingRunning, pendingTrackCount, readTrackState } from '../tracking';
@@ -36,7 +37,21 @@ export function TripScreen({ driverName, onLogout, onFixPermission }: { driverNa
     };
   }, [refresh]);
 
+  const [starting, setStarting] = useState(false);
+  const startTrip = useCallback(async () => {
+    setStarting(true);
+    try {
+      await api.startTrip();
+      await refresh();
+    } catch (e) {
+      Alert.alert('Не удалось начать рейс', (e as Error).message);
+    } finally {
+      setStarting(false);
+    }
+  }, [refresh]);
+
   const trip = state?.trip;
+  const planned = state?.plannedTrip;
   const locationOk = health?.permission === 'always' && health.servicesEnabled;
 
   return (
@@ -58,17 +73,35 @@ export function TripScreen({ driverName, onLogout, onFixPermission }: { driverNa
         </View>
       )}
 
+      <View style={s.card}>
+        <Row label="Машина" value={state?.vehiclePlate ?? 'не указана'} />
+      </View>
+
       {trip ? (
         <View style={s.card}>
           <Text style={s.h2}>Рейс {trip.number}</Text>
           <Row label="Маршрут" value={trip.route} />
-          <Row label="Дата выезда" value={trip.departureDate ? trip.departureDate.split('-').reverse().join('.') : '—'} />
-          <Row label="Машина" value={trip.vehicle ?? '—'} />
+          <Row label="Статус" value="В пути" />
+        </View>
+      ) : planned ? (
+        <View style={s.card}>
+          <Text style={s.h2}>Рейс {planned.number}</Text>
+          <Row label="Маршрут" value={planned.route} />
+          <Row label="Дата выезда" value={planned.departureDate ? planned.departureDate.split('-').reverse().join('.') : '—'} />
+          <Text style={s.muted}>Нажмите при выезде. После этого местоположение будет передаваться само.</Text>
+          <Pressable style={s.button} onPress={startTrip} disabled={starting}>
+            <Text style={s.buttonText}>{starting ? 'Отправляем…' : 'Начать рейс'}</Text>
+          </Pressable>
         </View>
       ) : (
         <View style={s.card}>
-          <Text style={s.h2}>Рейс не назначен</Text>
-          <Text style={s.muted}>Логист привяжет вас к рейсу при выезде. До этого местоположение не передаётся.</Text>
+          <Text style={s.h2}>Рейса нет</Text>
+          <Text style={s.muted}>
+            {state?.vehiclePlate
+              ? `Для машины ${state.vehiclePlate} рейс пока не заведён. Как только логист его создаст, он появится здесь.`
+              : 'В вашей учётной записи не указан госномер машины. Обратитесь к логисту.'}
+            {' '}До выезда местоположение не передаётся.
+          </Text>
         </View>
       )}
 

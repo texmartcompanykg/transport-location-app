@@ -87,16 +87,21 @@
       </section>
 
       <section id="tab-trips" class="tab hidden">
-        <details class="card">
-          <summary>Добавить рейс вручную (обычно рейсы приходят из 1С)</summary>
+        <p class="hint">Рейс привязывается к машине по госномеру. Приложение водителя само запрашивает рейс по госномеру из учётной записи водителя (вкладка «Водители»),
+          передача местоположения начинается, когда рейс «В пути»: логист нажимает «Выехал» или водитель нажимает «Начать рейс» в приложении.
+          Клиенты получают уведомления по накладным рейса.</p>
+        <details class="card" id="tripFormBox">
+          <summary id="tripFormTitle">Новый рейс</summary>
           <form id="tripForm" class="grid">
-            <label>Номер <input name="number" required /></label>
+            <input type="hidden" name="id" />
+            <label>Номер рейса <input name="number" required /></label>
             <label>Маршрут <input name="route" value="Бишкек — Москва" required /></label>
-            <label>Дата выезда <input name="departureDate" type="date" /></label>
-            <label>Машина <input name="vehicle" /></label>
-            <label>Код 1С <input name="externalId" /></label>
-            <label>Накладные (через запятую) <input name="waybills" /></label>
+            <label>Плановая дата выезда <input name="departureDate" type="date" /></label>
+            <label>Госномер машины <input name="vehiclePlate" required placeholder="01KG123ABC" /></label>
+            <label>Маршрут чекпоинтов <input name="routeCode" value="BISHKEK-MOSCOW" /></label>
+            <label class="wide">Накладные: по одной в строке, «номер код_клиента» <textarea name="waybills" rows="4" placeholder="WB-10045 C-1200&#10;WB-10046 C-0877"></textarea></label>
             <button type="submit">Сохранить</button>
+            <button type="button" class="secondary" id="tripFormReset">Очистить</button>
           </form>
         </details>
         <label class="inline"><input type="checkbox" id="activeOnly" checked /> только активные</label>
@@ -111,7 +116,7 @@
             <label>ФИО <input name="fullName" required /></label>
             <label>Телефон <input name="phone" required placeholder="+996 700 000 000" /></label>
             <label>Пароль для входа <input name="password" required minlength="6" /></label>
-            <label>Код в 1С <input name="externalId" /></label>
+            <label>Госномер машины <input name="vehiclePlate" placeholder="01KG123ABC" /></label>
             <button type="submit">Создать</button>
           </form>
         </details>
@@ -119,8 +124,8 @@
       </section>
 
       <section id="tab-checkpoints" class="tab hidden">
-        <p class="hint">Клиенту и в 1С уходит фраза чекпоинта. Точный адрес геокодера видит только логист.
-          «Дней до следующего» — плановое время пути, по нему клиенту показывается ожидаемая дата следующего пункта.</p>
+        <p class="hint">Клиенту уходит фраза чекпоинта. Точный адрес геокодера видит только логист.
+          «Дней до следующего» — норматив времени пути до следующего чекпоинта. Из суммы нормативов считается «дней до назначения»: когда груз проходит чекпоинт, срок прибытия = дата прохождения + дней до назначения. Для отдельного рейса логист может поставить срок вручную на вкладке «Рейсы». Push клиенту уходит только при прохождении чекпоинта, при задержке и при прибытии.</p>
         <table id="checkpointsTable"></table>
       </section>
 

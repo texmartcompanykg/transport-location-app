@@ -325,6 +325,7 @@ describe('живой трек для логиста', () => {
     await ctx.scheduler.tick();
     let alerts = (await ctx.admin('GET', '/api/admin/alerts')).json().filter((a: any) => a.type === 'no_signal');
     expect(alerts).toHaveLength(1);
+    expect(alerts[0].details).toBe('Местоположение не приходит больше 30 мин');
     await driver('POST', '/api/driver/track', { points: [{ clientUuid: uuid(), lat: 43, lon: 75, recordedAt: '2026-11-30T03:30:00Z' }] });
     alerts = (await ctx.admin('GET', '/api/admin/alerts')).json().filter((a: any) => a.type === 'no_signal');
     expect(alerts).toHaveLength(0);

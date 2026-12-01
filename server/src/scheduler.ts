@@ -94,7 +94,7 @@ export class Scheduler {
                   FROM trips t
                   WHERE t.status = 'in_transit' AND t.departed_at <= ?
                   AND NOT EXISTS (SELECT 1 FROM location_points p WHERE p.trip_id = t.id AND p.slot_at = ?)`)
-        .run(s, cfg.noDataAfterMinutes, now.toISOString(), s, s);
+        .run(s, String(cfg.noDataAfterMinutes), now.toISOString(), s, s);
       slot = previousSlot(new Date(slot.getTime() - 1), cfg.slotHoursBishkek);
     }
   }
@@ -111,7 +111,7 @@ export class Scheduler {
                 WHERE t.status = 'in_transit' AND t.departed_at < ?
                 AND COALESCE((SELECT MAX(recorded_at) FROM track_points tp WHERE tp.trip_id = t.id), t.departed_at) < ?
                 AND NOT EXISTS (SELECT 1 FROM alerts a WHERE a.type = 'no_signal' AND a.trip_id = t.id AND a.resolved_at IS NULL)`)
-      .run(st.noSignalAlertMinutes, now.toISOString(), cutoff, cutoff);
+      .run(String(st.noSignalAlertMinutes), now.toISOString(), cutoff, cutoff);
   }
 
   /** Автоподтверждение точек, которые логист не подтвердил до следующего среза (выключено по умолчанию) */

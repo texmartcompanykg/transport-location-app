@@ -381,7 +381,7 @@ const loadDrivers = guard(async () => {
             loadDrivers();
           }) }, 'изменить'))),
         h('td', {}, d.trip_number ? `${d.trip_number} (${TRIP_STATUS[d.trip_status] || d.trip_status})` : '—'),
-        h('td', {}, d.location_status_at ? h('span', { class: geoOk ? '' : 'warn' }, geoOk ? 'включена, «Всегда»' : `проблема: ${d.location_services_enabled ? '' : 'выключена '}${d.location_permission || ''}`) : h('span', { class: 'muted' }, 'нет данных'),
+        h('td', {}, d.location_status_at ? h('span', { class: geoOk ? '' : 'warn' }, geoOk ? 'включена, «Всегда»' : !d.location_services_enabled ? 'выключена на телефоне' : d.location_permission === 'when_in_use' ? 'только «При использовании»' : 'нет разрешения') : h('span', { class: 'muted' }, 'нет данных'),
           h('div', { class: 'muted' }, bishkek(d.location_status_at))),
         h('td', {}, h('div', { class: 'actions' },
           h('button', { class: 'secondary', onclick: guard(async () => {

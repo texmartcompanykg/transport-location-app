@@ -11,7 +11,7 @@ export interface Config {
   slotHoursBishkek: number[];
   /** Окно после планового времени, после которого рейс получает отметку «Нет данных», п. 4.3.5 */
   noDataAfterMinutes: number;
-  /** Ключ, которым 1С и бэкенд приложения Red Express/ЛК ходят в API */
+  /** Ключ, которым бэкенд приложения Red Express / ЛК клиента ходит в API */
   integrationApiKey: string;
   /** Автоподтверждение неподтверждённых точек при наступлении следующего среза (открытый вопрос 8.3, по умолчанию выключено) */
   autoConfirmOnNextSlot: boolean;

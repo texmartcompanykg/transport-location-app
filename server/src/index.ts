@@ -8,7 +8,7 @@ import { Scheduler } from './scheduler.js';
 import { seedDraftCheckpoints } from './checkpoints.js';
 
 const cfg = loadConfig();
-if (!cfg.integrationApiKey) console.warn('INTEGRATION_API_KEY не задан: API для 1С и клиентского приложения закрыт');
+if (!cfg.integrationApiKey) console.warn('INTEGRATION_API_KEY не задан: API для клиентского приложения закрыт');
 
 const db = openDb(cfg.dbPath);
 seedDraftCheckpoints(db);

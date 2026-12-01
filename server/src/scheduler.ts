@@ -4,6 +4,10 @@ import { previousSlot } from './slots.js';
 
 const MIN = 60_000;
 
+/** Водитель для уведомления по рейсу: кто последним присылал трек, иначе закреплённый за машиной */
+const TRIP_DRIVER_SQL = `COALESCE((SELECT driver_id FROM track_points tp WHERE tp.trip_id = t.id ORDER BY recorded_at DESC LIMIT 1),
+  (SELECT id FROM drivers d WHERE d.vehicle_plate = t.vehicle_plate AND d.active = 1 ORDER BY id LIMIT 1))`;
+
 /**
  * Фоновые задачи сервера, запускаются раз в минуту:
  * - в момент среза будит приложения водителей push-сообщением (дополнительно к их собственному расписанию);
@@ -64,8 +68,8 @@ export class Scheduler {
       if (this.state(key) === slot.toISOString()) continue;
       this.setState(key, slot.toISOString());
       const rows = this.svc.db
-        .prepare(`SELECT d.push_token FROM trips t JOIN drivers d ON d.id = t.driver_id
-                  WHERE t.status IN ('planned','in_transit') AND d.push_token IS NOT NULL
+        .prepare(`SELECT d.push_token FROM trips t JOIN drivers d ON d.vehicle_plate = t.vehicle_plate AND d.active = 1
+                  WHERE t.status = 'in_transit' AND d.push_token IS NOT NULL
                   AND NOT EXISTS (SELECT 1 FROM location_points p WHERE p.trip_id = t.id AND p.slot_at = ?)`)
         .all(slot.toISOString()) as { push_token: string }[];
       if (rows.length) {
@@ -86,9 +90,9 @@ export class Scheduler {
       const s = slot.toISOString();
       this.svc.db
         .prepare(`INSERT OR IGNORE INTO alerts (type, trip_id, driver_id, slot_at, details, created_at)
-                  SELECT 'no_data', t.id, t.driver_id, ?, 'Точка не получена в течение ' || ? || ' мин после планового времени', ?
+                  SELECT 'no_data', t.id, ${TRIP_DRIVER_SQL}, ?, 'Точка не получена в течение ' || ? || ' мин после планового времени', ?
                   FROM trips t
-                  WHERE t.status IN ('planned','in_transit') AND t.driver_id IS NOT NULL AND t.driver_assigned_at <= ?
+                  WHERE t.status = 'in_transit' AND t.departed_at <= ?
                   AND NOT EXISTS (SELECT 1 FROM location_points p WHERE p.trip_id = t.id AND p.slot_at = ?)`)
         .run(s, cfg.noDataAfterMinutes, now.toISOString(), s, s);
       slot = previousSlot(new Date(slot.getTime() - 1), cfg.slotHoursBishkek);
@@ -102,10 +106,10 @@ export class Scheduler {
     const cutoff = new Date(now.getTime() - st.noSignalAlertMinutes * MIN).toISOString();
     this.svc.db
       .prepare(`INSERT INTO alerts (type, trip_id, driver_id, details, created_at)
-                SELECT 'no_signal', t.id, t.driver_id, 'Местоположение не приходит больше ' || ? || ' мин', ?
+                SELECT 'no_signal', t.id, ${TRIP_DRIVER_SQL}, 'Местоположение не приходит больше ' || ? || ' мин', ?
                 FROM trips t
-                WHERE t.status IN ('planned','in_transit') AND t.driver_id IS NOT NULL AND t.driver_assigned_at < ?
-                AND COALESCE((SELECT MAX(recorded_at) FROM track_points tp WHERE tp.trip_id = t.id), t.driver_assigned_at) < ?
+                WHERE t.status = 'in_transit' AND t.departed_at < ?
+                AND COALESCE((SELECT MAX(recorded_at) FROM track_points tp WHERE tp.trip_id = t.id), t.departed_at) < ?
                 AND NOT EXISTS (SELECT 1 FROM alerts a WHERE a.type = 'no_signal' AND a.trip_id = t.id AND a.resolved_at IS NULL)`)
       .run(st.noSignalAlertMinutes, now.toISOString(), cutoff, cutoff);
   }

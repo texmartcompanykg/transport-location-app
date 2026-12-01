@@ -8,15 +8,21 @@ const SLOTS = [10, 22];
 let uuidN = 0;
 const uuid = () => `uuid-${++uuidN}-xxxxxxxx`;
 
-async function tripWithDriver(ctx: Awaited<ReturnType<typeof setup>>) {
-  const d = await ctx.createDriver();
-  const r = await ctx.integ('PUT', '/api/1c/trips/TR-001', {
-    number: 'МР-001', route: 'Бишкек — Москва', departureDate: '2026-11-29', vehicle: 'Volvo 01KG123ABC',
-    driverPhone: '+996 700 111 222',
-    waybills: [{ number: 'WB-1', clientId: 'C1' }, { number: 'WB-2', clientId: 'C2' }],
-  });
+type Ctx = Awaited<ReturnType<typeof setup>>;
+
+async function createTrip(ctx: Ctx, number: string, vehiclePlate: string, waybills: { number: string; clientId?: string }[] = []) {
+  const r = await ctx.admin('POST', '/api/admin/trips', { number, route: 'Бишкек — Москва', departureDate: '2026-11-29', vehiclePlate, waybills });
   expect(r.statusCode).toBe(200);
-  return { ...d, tripId: r.json().id as number };
+  return r.json().id as number;
+}
+
+/** Водитель с госномером 01KG123ABC, рейс на эту машину с двумя накладными, водитель нажал «Начать рейс» */
+async function tripWithDriver(ctx: Ctx) {
+  const d = await ctx.createDriver();
+  const tripId = await createTrip(ctx, 'МР-001', '01 KG 123 ABC', [{ number: 'WB-1', clientId: 'C1' }, { number: 'WB-2', clientId: 'C2' }]);
+  const start = await d.driver('POST', '/api/driver/trip/start');
+  expect(start.json()).toMatchObject({ id: tripId, status: 'in_transit' });
+  return { ...d, tripId };
 }
 
 describe('срезы по Бишкеку', () => {
@@ -57,12 +63,13 @@ describe('чекпоинты', () => {
 });
 
 describe('сценарии приёмки (п. 7 ТЗ)', () => {
-  it('1–3: привязка → точка в 10:00 → подтверждение → местоположение под всеми накладными', async () => {
+  it('1–3: рейс по госномеру → точка в 10:00 → подтверждение → местоположение под всеми накладными', async () => {
     const ctx = await setup();
     const { driver, tripId } = await tripWithDriver(ctx);
 
     const me = await driver('GET', '/api/driver/me');
-    expect(me.json().trip).toMatchObject({ number: 'МР-001', route: 'Бишкек — Москва', vehicle: 'Volvo 01KG123ABC', status: 'in_transit' });
+    expect(me.json().trip).toMatchObject({ number: 'МР-001', route: 'Бишкек — Москва', vehiclePlate: '01KG123ABC', status: 'in_transit' });
+    expect(me.json().driver.vehiclePlate).toBe('01KG123ABC');
 
     ctx.clock.t = new Date('2026-11-30T04:01:00Z');
     const sent = await driver('POST', '/api/driver/points', {
@@ -138,11 +145,11 @@ describe('сценарии приёмки (п. 7 ТЗ)', () => {
     expect(alerts).toHaveLength(0);
   });
 
-  it('6: после завершения рейса передача прекращается, водитель отвязан', async () => {
+  it('6: после завершения рейса передача прекращается', async () => {
     const ctx = await setup();
-    const { driver } = await tripWithDriver(ctx);
+    const { driver, tripId } = await tripWithDriver(ctx);
     ctx.clock.t = new Date('2026-11-30T05:00:00Z');
-    await ctx.integ('POST', '/api/1c/trips/TR-001/status', { status: 'arrived' });
+    await ctx.admin('POST', `/api/admin/trips/${tripId}/status`, { status: 'arrived' });
     expect((await driver('GET', '/api/driver/me')).json().trip).toBeNull();
     ctx.clock.t = new Date('2026-11-30T16:01:00Z');
     const r = await driver('POST', '/api/driver/points', { points: [{ clientUuid: uuid(), lat: 55, lon: 37, recordedAt: '2026-11-30T16:00:00Z' }] });
@@ -153,33 +160,64 @@ describe('сценарии приёмки (п. 7 ТЗ)', () => {
   });
 });
 
-describe('привязка водителя', () => {
-  it('один активный рейс на водителя и замена в пути', async () => {
+describe('рейс по госномеру', () => {
+  it('приложение видит запланированный рейс своей машины, водитель начинает его; до этого координаты не принимаются', async () => {
     const ctx = await setup();
-    const { id: driverA, tripId } = await tripWithDriver(ctx);
-    const trip2 = (await ctx.integ('PUT', '/api/1c/trips/TR-002', { number: 'МР-002', route: 'Бишкек — Москва' })).json();
-    const busy = await ctx.admin('POST', `/api/admin/trips/${trip2.id}/driver`, { driverId: driverA });
-    expect(busy.statusCode).toBe(409);
+    const { driver } = await ctx.createDriver('+996700111222', 'а 777 вс'); // кириллица и пробелы
+    const tripId = await createTrip(ctx, 'МР-010', 'A777BC');
+    let me = (await driver('GET', '/api/driver/me')).json();
+    expect(me.driver.vehiclePlate).toBe('A777BC');
+    expect(me.trip).toBeNull();
+    expect(me.plannedTrip).toMatchObject({ id: tripId, status: 'planned' });
+    const early = await driver('POST', '/api/driver/track', { points: [{ clientUuid: uuid(), lat: 43, lon: 75, recordedAt: '2026-11-30T02:59:00Z' }] });
+    expect(early.json()).toMatchObject({ tracking: false, results: [{ status: 'rejected', error: 'NO_ACTIVE_TRIP' }] });
 
-    const b = await ctx.createDriver('+996700333444');
-    ctx.clock.t = new Date('2026-12-01T00:00:00Z');
-    const swap = await ctx.admin('POST', `/api/admin/trips/${tripId}/driver`, { driverId: b.id, reason: 'Замена в Актобе' });
-    expect(swap.json().driver_id).toBe(b.id);
-    const detail = (await ctx.admin('GET', `/api/admin/trips/${tripId}`)).json();
-    expect(detail.drivers).toHaveLength(2);
-    expect(detail.drivers[0].unassigned_at).toBe('2026-12-01T00:00:00.000Z');
-    // Старый водитель теперь свободен
-    expect((await ctx.admin('POST', `/api/admin/trips/${trip2.id}/driver`, { driverId: driverA })).statusCode).toBe(200);
+    await driver('POST', '/api/driver/trip/start');
+    me = (await driver('GET', '/api/driver/me')).json();
+    expect(me.trip).toMatchObject({ id: tripId, status: 'in_transit' });
+    expect((await ctx.admin('GET', `/api/admin/trips/${tripId}`)).json().trip).toMatchObject({ departed_at: '2026-11-30T03:00:00.000Z', departed_by: 'Водитель Иванов Иван' });
+    // точка, снятая до выезда, к рейсу не относится
+    const before = await driver('POST', '/api/driver/track', { points: [{ clientUuid: uuid(), lat: 43, lon: 75, recordedAt: '2026-11-30T02:58:00Z' }] });
+    expect(before.json().results[0].status).toBe('rejected');
   });
 
-  it('точка, снятая до замены, но отправленная после, остаётся за старым рейсом', async () => {
+  it('одна машина — один рейс в пути; следующий рейс можно запланировать заранее', async () => {
+    const ctx = await setup();
+    const { tripId } = await tripWithDriver(ctx);
+    const next = await createTrip(ctx, 'МР-002', '01KG123ABC');
+    const busy = await ctx.admin('POST', `/api/admin/trips/${next}/status`, { status: 'in_transit' });
+    expect(busy.statusCode).toBe(409);
+    expect(busy.json().error).toBe('VEHICLE_BUSY');
+    await ctx.admin('POST', `/api/admin/trips/${tripId}/status`, { status: 'arrived' });
+    expect((await ctx.admin('POST', `/api/admin/trips/${next}/status`, { status: 'in_transit' })).statusCode).toBe(200);
+  });
+
+  it('водитель без госномера рейса не видит и координаты не передаёт', async () => {
+    const ctx = await setup();
+    await createTrip(ctx, 'МР-001', '01KG123ABC');
+    const { driver } = await ctx.createDriver('+996700999999', null);
+    expect((await driver('GET', '/api/driver/me')).json()).toMatchObject({ trip: null, plannedTrip: null });
+    expect((await driver('POST', '/api/driver/trip/start')).statusCode).toBe(404);
+  });
+
+  it('замена водителя в пути: логист ставит госномер новому водителю, точки старого из очереди остаются за рейсом', async () => {
     const ctx = await setup();
     const a = await tripWithDriver(ctx);
-    const b = await ctx.createDriver('+996700333444');
+    ctx.clock.t = new Date('2026-11-30T03:30:00Z');
+    await a.driver('POST', '/api/driver/track', { points: [{ clientUuid: uuid(), tripId: a.tripId, lat: 43, lon: 75, recordedAt: '2026-11-30T03:25:00Z' }] });
+    const b = await ctx.createDriver('+996700333444', null);
     ctx.clock.t = new Date('2026-11-30T05:00:00Z');
-    await ctx.admin('POST', `/api/admin/trips/${a.tripId}/driver`, { driverId: b.id });
-    const r = await a.driver('POST', '/api/driver/points', { points: [{ clientUuid: uuid(), lat: 43, lon: 75, recordedAt: '2026-11-30T04:00:10Z' }] });
+    await ctx.admin('PUT', `/api/admin/drivers/${a.id}`, { vehiclePlate: null });
+    await ctx.admin('PUT', `/api/admin/drivers/${b.id}`, { vehiclePlate: '01KG123ABC' });
+    expect((await b.driver('GET', '/api/driver/me')).json().trip.id).toBe(a.tripId);
+    expect((await a.driver('GET', '/api/driver/me')).json().trip).toBeNull();
+    // точку среза 10:00 старый водитель снял до замены, а отправил после — она принимается
+    const r = await a.driver('POST', '/api/driver/points', { points: [{ clientUuid: uuid(), tripId: a.tripId, lat: 43, lon: 75, recordedAt: '2026-11-30T04:00:10Z' }] });
     expect(r.json().results[0].status).toBe('accepted');
+    const fresh = await b.driver('POST', '/api/driver/track', { points: [{ clientUuid: uuid(), lat: 43.1, lon: 75, recordedAt: '2026-11-30T04:59:00Z' }] });
+    expect(fresh.json().results[0].status).toBe('accepted');
+    const detail = (await ctx.admin('GET', `/api/admin/trips/${a.tripId}`)).json();
+    expect(detail.drivers.map((d: any) => d.phone).sort()).toEqual(['+996700111222', '+996700333444']);
   });
 });
 
@@ -187,8 +225,9 @@ describe('админ-панель', () => {
   it('исправление текста перед подтверждением и массовое подтверждение среза', async () => {
     const ctx = await setup();
     const a = await tripWithDriver(ctx);
-    const b = await ctx.createDriver('+996700333444');
-    const t2 = (await ctx.integ('PUT', '/api/1c/trips/TR-002', { number: 'МР-002', route: 'Бишкек — Москва', driverPhone: '+996700333444', waybills: [{ number: 'WB-3', clientId: 'C1' }] })).json();
+    const b = await ctx.createDriver('+996700333444', '02KG456DEF');
+    await createTrip(ctx, 'МР-002', '02KG456DEF', [{ number: 'WB-3', clientId: 'C1' }]);
+    await b.driver('POST', '/api/driver/trip/start');
     ctx.clock.t = new Date('2026-11-30T16:05:00Z');
     for (const d of [a.driver, b.driver]) {
       const r = await d('POST', '/api/driver/points', { points: [{ clientUuid: uuid(), lat: 50, lon: 57, recordedAt: '2026-11-30T16:00:00Z' }] });
@@ -201,7 +240,6 @@ describe('админ-панель', () => {
     expect(bulk).toEqual({ confirmed: 1, skipped: [] });
     expect((await ctx.integ('GET', '/api/client/waybills/WB-1/location')).json().current.text).toBe('На территории Казахстана, около Актобе');
     expect((await ctx.integ('GET', '/api/client/waybills/WB-3/location')).json().current.updatedAt).toBe('30.11.2026, 22:00');
-    expect(t2.driver_id).toBe(b.id);
   });
 
   it('push клиенту можно выключить; карта клиенту только по настройке', async () => {
@@ -228,8 +266,9 @@ describe('админ-панель', () => {
     expect(ctx.pusher.calls[0].tokens).toEqual(['ExponentPushToken[abcdefghijk]']);
   });
 
-  it('API интеграции закрыт без ключа, админка без входа', async () => {
+  it('API интеграции закрыт без ключа, админка без входа, приёма из 1С нет', async () => {
     const ctx = await setup();
+    expect((await ctx.integ('PUT', '/api/1c/trips/TR-1', { number: '1', route: 'x' })).statusCode).toBe(404);
     expect((await ctx.app.inject({ method: 'GET', url: '/api/client/waybills/WB-1/location' })).statusCode).toBe(401);
     expect((await ctx.app.inject({ method: 'GET', url: '/api/admin/points' })).statusCode).toBe(401);
   });
@@ -334,7 +373,7 @@ describe('push клиенту и срок прибытия', () => {
     await ctx.scheduler.tick();
     expect((await ctx.integ('GET', '/api/client/waybills/WB-1/location')).json().eta).toMatchObject({ date: '08.12.2026', manual: true });
     await ctx.admin('POST', `/api/admin/trips/${tripId}/eta`, { date: '2026-12-07' }); // раньше — без push
-    await ctx.integ('POST', '/api/1c/trips/TR-001/status', { status: 'arrived' });
+    await ctx.admin('POST', `/api/admin/trips/${tripId}/status`, { status: 'arrived' });
     await ctx.scheduler.tick();
     expect(events(ctx)).toEqual(['checkpoint_passed', 'delay', 'arrived']);
     expect(ctx.sender.sent.filter((s) => s.payload.waybillNumber === 'WB-1').at(-1)!.payload).toMatchObject({ title: 'Груз по накладной №WB-1 прибыл', body: 'Груз прибыл на склад.' });

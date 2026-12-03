@@ -6,7 +6,7 @@ import { formatBishkek, nextSlot } from '../slots';
 import { isTrackingRunning, pendingTrackCount, readTrackState } from '../tracking';
 import { colors, s } from '../theme';
 
-export function TripScreen({ driverName, onLogout, onFixPermission }: { driverName: string; onLogout: () => void; onFixPermission: () => void }) {
+export function TripScreen({ driverName, onLogout, onFixPermission, onOpenChat }: { driverName: string; onLogout: () => void; onFixPermission: () => void; onOpenChat: () => void }) {
   const [state, setState] = useState<LocalState | null>(null);
   const [health, setHealth] = useState<LocationHealth | null>(null);
   const [queued, setQueued] = useState(0);
@@ -76,6 +76,19 @@ export function TripScreen({ driverName, onLogout, onFixPermission }: { driverNa
       <View style={s.card}>
         <Row label="Машина" value={state?.vehiclePlate ?? 'не указана'} />
       </View>
+
+      {/* Чат с логистом: текст, голосовые, фото, видео, файлы (ТЗ, раздел 12) */}
+      <Pressable style={[s.card, { flexDirection: 'row', alignItems: 'center', justifyContent: 'space-between' }]} onPress={onOpenChat}>
+        <View style={{ flexShrink: 1 }}>
+          <Text style={[s.text, { fontWeight: '600' }]}>💬 Написать логисту</Text>
+          <Text style={s.muted}>Текст, голосовое, фото, видео, файлы</Text>
+        </View>
+        {!!state?.chatUnread && (
+          <View style={{ backgroundColor: colors.accent, borderRadius: 999, minWidth: 28, paddingHorizontal: 8, paddingVertical: 3, alignItems: 'center' }}>
+            <Text style={{ color: '#fff', fontWeight: '700' }}>{state.chatUnread}</Text>
+          </View>
+        )}
+      </Pressable>
 
       {trip ? (
         <View style={s.card}>

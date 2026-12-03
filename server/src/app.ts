@@ -7,6 +7,7 @@ import { AppError, Service, normalizePhone as normalize, type TripRow } from './
 import { bearer, createSession, deleteSession, resolveSession, safeEqual, verifyPassword } from './auth.js';
 import { listCheckpoints } from './checkpoints.js';
 import { nextSlot, previousSlot } from './slots.js';
+import { CHAT_LIMITS, Chat } from './chat.js';
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -19,8 +20,9 @@ declare module 'fastify' {
 
 const tripStatus = z.enum(['planned', 'in_transit', 'arrived', 'completed', 'cancelled']);
 
-export function buildApp(svc: Service, opts: { logger?: boolean } = {}): FastifyInstance {
+export function buildApp(svc: Service, opts: { logger?: boolean; chat?: Chat } = {}): FastifyInstance {
   const app = Fastify({ logger: opts.logger ?? false, trustProxy: true });
+  const chat = opts.chat ?? new Chat(svc);
 
   app.setErrorHandler((err, _req, reply) => {
     if (err instanceof AppError) return reply.status(err.status).send({ error: err.code, message: err.message });
@@ -79,9 +81,24 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
           previousSlot: previousSlot(now, svc.cfg.slotHoursBishkek).toISOString(),
           nextSlot: nextSlot(now, svc.cfg.slotHoursBishkek).toISOString(),
         },
+        chat: { unread: chat.unreadForDriver(req.driverId!), quickReplies: svc.getSettings().chatQuickReplies },
         serverTime: now.toISOString(),
       };
     });
+
+    // Чат с логистом (ТЗ, раздел 12)
+    registerChunkParser(r);
+    r.get('/api/driver/chat', async (req) => {
+      const q = pageQuery.parse(req.query);
+      return { messages: chat.messages(req.driverId!, q), unread: chat.unreadForDriver(req.driverId!), quickReplies: svc.getSettings().chatQuickReplies };
+    });
+    r.get('/api/driver/chat/statuses', async (req) => chat.statuses(req.driverId!, z.coerce.number().int().nonnegative().parse((req.query as any).sinceId ?? 0)));
+    r.post('/api/driver/chat/messages', async (req) => chat.send(req.driverId!, { kind: 'driver', id: req.driverId! }, messageBody.parse(req.body)));
+    r.post('/api/driver/chat/read', async (req) => chat.markRead(req.driverId!, 'driver'));
+    r.post('/api/driver/chat/uploads', async (req) => chat.startUpload(req.driverId!, { kind: 'driver', id: req.driverId! }, uploadBody.parse(req.body)));
+    r.put('/api/driver/chat/uploads/:uploadId', async (req) =>
+      chat.appendChunk(req.driverId!, { kind: 'driver', id: req.driverId! }, uploadIdParam.parse((req.params as any).uploadId), offsetQuery(req), chunkBody(req)),
+    );
 
     /** Водитель отмечает выезд по запланированному рейсу своей машины */
     r.post('/api/driver/trip/start', async (req) => {
@@ -264,6 +281,8 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
     r.put('/api/admin/settings', async (req) => {
       const b = z
         .object({
+          chatWaitAlertMinutes: z.number().int().min(1).max(24 * 60).optional(),
+          chatQuickReplies: z.array(z.string().trim().min(1).max(100)).max(20).optional(),
           trackingEnabled: z.boolean().optional(),
           trackingIntervalMinutes: z.number().int().min(1).max(60).optional(),
           noSignalAlertMinutes: z.number().int().min(10).max(24 * 60).optional(),
@@ -282,6 +301,29 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
       const q = z.object({ from: z.string(), to: z.string() }).parse(req.query);
       return svc.noDataReport(q.from, q.to);
     });
+    // Сообщения: переписка с водителями (ТЗ, раздел 12)
+    registerChunkParser(r);
+    const logistParty = (req: FastifyRequest) => ({ kind: 'logist' as const, id: req.logist!.id });
+    r.get('/api/admin/chat/summary', async () => chat.summary());
+    r.get('/api/admin/chat/dialogs', async (req) => {
+      const q = z.object({ q: z.string().max(100).optional(), filter: z.enum(['all', 'unread', 'mine', 'in_transit']).optional() }).parse(req.query);
+      return chat.dialogs({ ...q, logistId: req.logist!.id });
+    });
+    r.get('/api/admin/chat/dialogs/:id', async (req) => ({ dialog: chat.dialog(id(req)), messages: chat.messages(id(req), pageQuery.parse(req.query)) }));
+    r.get('/api/admin/chat/dialogs/:id/messages', async (req) => chat.messages(id(req), pageQuery.parse(req.query)));
+    r.get('/api/admin/chat/dialogs/:id/statuses', async (req) => chat.statuses(id(req), z.coerce.number().int().nonnegative().parse((req.query as any).sinceId ?? 0)));
+    r.post('/api/admin/chat/dialogs/:id/messages', async (req) => chat.send(id(req), logistParty(req), messageBody.parse(req.body)));
+    r.post('/api/admin/chat/dialogs/:id/read', async (req) => chat.markRead(id(req), 'logist'));
+    r.post('/api/admin/chat/dialogs/:id/assign', async (req) => {
+      const { mine } = z.object({ mine: z.boolean() }).parse(req.body);
+      return chat.assign(id(req), mine ? req.logist!.id : null);
+    });
+    r.post('/api/admin/chat/dialogs/:id/uploads', async (req) => chat.startUpload(id(req), logistParty(req), uploadBody.parse(req.body)));
+    r.put('/api/admin/chat/dialogs/:id/uploads/:uploadId', async (req) =>
+      chat.appendChunk(id(req), logistParty(req), uploadIdParam.parse((req.params as any).uploadId), offsetQuery(req), chunkBody(req)),
+    );
+    r.delete('/api/admin/chat/messages/:id', async (req) => chat.deleteByLogist(id(req), req.logist!.id));
+
     r.get('/api/admin/outbox', async () =>
       svc.db.prepare('SELECT id, kind, attempts, last_error, next_attempt_at, sent_at, created_at FROM outbox ORDER BY id DESC LIMIT 100').all(),
     );
@@ -307,11 +349,62 @@ export function buildApp(svc: Service, opts: { logger?: boolean } = {}): Fastify
     });
   });
 
+  // Файлы чата: по подписанной ссылке с ограниченным сроком (её можно поставить в <img>/<audio>/<video>)
+  app.get('/api/chat/files/:id/:name', async (req, reply) => {
+    const q = z.object({ exp: z.coerce.number().int(), sig: z.string().min(10).max(100) }).parse(req.query);
+    const f = chat.resolveFile(z.coerce.number().int().positive().parse((req.params as any).id), q.exp, q.sig);
+    const inline = /^(image|audio|video)\//.test(f.mime) || f.mime === 'application/pdf';
+    reply.header('Content-Disposition', `${inline ? 'inline' : 'attachment'}; filename*=UTF-8''${encodeURIComponent(f.name)}`);
+    reply.header('Cache-Control', 'private, max-age=3600');
+    reply.header('X-Content-Type-Options', 'nosniff');
+    return reply.sendFile(f.path, f.dir);
+  });
+
   // Статика админ-панели
   app.register(fastifyStatic, { root: join(here, '..', 'public'), prefix: '/' });
   app.get('/', async (_req, reply) => reply.redirect('/admin/'));
 
   return app;
+}
+
+const pageQuery = z.object({
+  afterId: z.coerce.number().int().nonnegative().optional(),
+  beforeId: z.coerce.number().int().positive().optional(),
+  limit: z.coerce.number().int().min(1).max(200).optional(),
+});
+
+const uploadIdParam = z.string().min(8).max(64).regex(/^[A-Za-z0-9_-]+$/);
+
+const uploadBody = z.object({
+  uploadId: uploadIdParam,
+  name: z.string().min(1).max(255),
+  mime: z.string().max(100).default('application/octet-stream'),
+  size: z.number().int().positive(),
+});
+
+const messageBody = z.object({
+  clientUuid: z.string().min(8).max(64),
+  kind: z.enum(['text', 'voice', 'photo', 'video', 'file', 'location']),
+  text: z.string().max(CHAT_LIMITS.textMax).nullish(),
+  uploadId: uploadIdParam.nullish(),
+  durationSec: z.number().nonnegative().max(3600).nullish(),
+  lat: z.number().min(-90).max(90).nullish(),
+  lon: z.number().min(-180).max(180).nullish(),
+  sentAt: z.string().datetime({ offset: true }).nullish(),
+});
+
+/** Части файла приходят как application/octet-stream */
+function registerChunkParser(r: FastifyInstance) {
+  r.addContentTypeParser('application/octet-stream', { parseAs: 'buffer', bodyLimit: CHAT_LIMITS.chunkMax }, (_req, body, done) => done(null, body));
+}
+
+function offsetQuery(req: FastifyRequest) {
+  return z.coerce.number().int().nonnegative().parse((req.query as any).offset);
+}
+
+function chunkBody(req: FastifyRequest): Buffer {
+  if (!Buffer.isBuffer(req.body)) throw new AppError(415, 'BAD_CONTENT_TYPE', 'Часть файла отправляется как application/octet-stream');
+  return req.body;
 }
 
 function publicDriver(d: any) {

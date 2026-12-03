@@ -88,8 +88,17 @@ export async function flushOutbox(db: DB, sender: Sender, now: Date, limit = 50)
  * Push водителю (data-only): будит приложение в момент среза, чтобы оно сняло координаты.
  * Используется Expo Push Service — он сам доставляет через FCM (Android) и APNs (iOS).
  */
+export interface ChatPush {
+  title: string;
+  body: string;
+  badge: number;
+  messageId: number;
+}
+
 export interface DriverPusher {
   wake(tokens: string[], slotAt: Date): Promise<void>;
+  /** Видимое уведомление о новом сообщении логиста в чате (ТЗ, п. 12.4.1) */
+  chatMessage(token: string, push: ChatPush): Promise<void>;
 }
 
 export class ExpoDriverPusher implements DriverPusher {
@@ -103,14 +112,34 @@ export class ExpoDriverPusher implements DriverPusher {
         priority: 'high',
         _contentAvailable: true,
       }));
-      const headers: Record<string, string> = { 'Content-Type': 'application/json' };
-      if (this.accessToken) headers.Authorization = `Bearer ${this.accessToken}`;
-      const res = await this.fetchImpl('https://exp.host/--/api/v2/push/send', { method: 'POST', headers, body: JSON.stringify(messages) });
-      if (!res.ok) throw new Error(`Expo push HTTP ${res.status}`);
+      await this.post(messages);
     }
+  }
+
+  async chatMessage(token: string, push: ChatPush): Promise<void> {
+    await this.post([
+      {
+        to: token,
+        title: push.title,
+        body: push.body,
+        badge: push.badge,
+        sound: 'default',
+        priority: 'high',
+        channelId: 'chat',
+        data: { type: 'chat_message', messageId: push.messageId },
+      },
+    ]);
+  }
+
+  private async post(messages: unknown[]) {
+    const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+    if (this.accessToken) headers.Authorization = `Bearer ${this.accessToken}`;
+    const res = await this.fetchImpl('https://exp.host/--/api/v2/push/send', { method: 'POST', headers, body: JSON.stringify(messages) });
+    if (!res.ok) throw new Error(`Expo push HTTP ${res.status}`);
   }
 }
 
 export class NoopDriverPusher implements DriverPusher {
   async wake(): Promise<void> {}
+  async chatMessage(): Promise<void> {}
 }

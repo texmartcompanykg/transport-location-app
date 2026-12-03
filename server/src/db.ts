@@ -115,7 +115,7 @@ CREATE INDEX IF NOT EXISTS points_trip ON location_points(trip_id, recorded_at);
 
 CREATE TABLE IF NOT EXISTS alerts (
   id INTEGER PRIMARY KEY,
-  type TEXT NOT NULL CHECK (type IN ('no_data','location_disabled','no_signal')),
+  type TEXT NOT NULL CHECK (type IN ('no_data','location_disabled','no_signal','chat_unanswered')),
   trip_id INTEGER REFERENCES trips(id) ON DELETE CASCADE,
   driver_id INTEGER REFERENCES drivers(id),
   slot_at TEXT,
@@ -167,6 +167,52 @@ CREATE TABLE IF NOT EXISTS settings (
   value TEXT NOT NULL
 );
 
+-- Чат водителя с логистом (ТЗ, раздел 12). Один диалог на водителя.
+CREATE TABLE IF NOT EXISTS chat_dialogs (
+  driver_id INTEGER PRIMARY KEY REFERENCES drivers(id),
+  assigned_logist_id INTEGER REFERENCES logists(id),  -- «Ответственный» логист
+  last_message_id INTEGER,
+  last_message_at TEXT
+);
+
+-- Файлы чата: загружаются частями с докачкой, затем прикладываются к сообщению
+CREATE TABLE IF NOT EXISTS chat_files (
+  id INTEGER PRIMARY KEY,
+  upload_id TEXT NOT NULL UNIQUE,     -- идентификатор с телефона/браузера: повторная загрузка продолжает ту же
+  driver_id INTEGER NOT NULL REFERENCES drivers(id),  -- диалог, к которому относится файл
+  uploader_kind TEXT NOT NULL CHECK (uploader_kind IN ('driver','logist')),
+  uploader_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  mime TEXT NOT NULL,
+  size INTEGER NOT NULL,
+  received INTEGER NOT NULL DEFAULT 0,
+  path TEXT,                          -- имя файла в каталоге чата; NULL — удалён по сроку хранения
+  completed_at TEXT,
+  created_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS chat_messages (
+  id INTEGER PRIMARY KEY,
+  client_uuid TEXT NOT NULL UNIQUE,   -- идемпотентность отправки из офлайн-очереди
+  driver_id INTEGER NOT NULL REFERENCES drivers(id),
+  direction TEXT NOT NULL CHECK (direction IN ('in','out')),  -- in — от водителя, out — от логиста
+  logist_id INTEGER REFERENCES logists(id),
+  kind TEXT NOT NULL CHECK (kind IN ('text','voice','photo','video','file','location')),
+  text TEXT,
+  file_id INTEGER REFERENCES chat_files(id),
+  duration_sec REAL,                  -- длительность голосового или видео
+  lat REAL,                           -- местоположение водителя в момент отправки (если свежее)
+  lon REAL,
+  trip_id INTEGER REFERENCES trips(id) ON DELETE SET NULL,
+  sent_at TEXT NOT NULL,              -- когда нажали «Отправить» (время телефона/браузера)
+  created_at TEXT NOT NULL,           -- когда принял сервер
+  read_at TEXT,                       -- когда прочитал собеседник
+  deleted_at TEXT
+);
+CREATE INDEX IF NOT EXISTS chat_messages_dialog ON chat_messages(driver_id, id);
+CREATE INDEX IF NOT EXISTS chat_messages_unread ON chat_messages(direction, read_at) WHERE read_at IS NULL;
+CREATE INDEX IF NOT EXISTS chat_messages_trip ON chat_messages(trip_id);
+
 CREATE TABLE IF NOT EXISTS job_state (
   name TEXT PRIMARY KEY,
   value TEXT NOT NULL
@@ -178,6 +224,22 @@ export function openDb(path: string): DB {
   const db = new Database(path);
   db.pragma('journal_mode = WAL');
   db.pragma('foreign_keys = ON');
+  migrate(db);
   db.exec(SCHEMA);
   return db;
+}
+
+/** Изменения схемы для баз, созданных прежними версиями */
+function migrate(db: DB) {
+  const alerts = db.prepare("SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'alerts'").get() as { sql: string } | undefined;
+  if (alerts && !alerts.sql.includes('chat_unanswered')) {
+    // В SQLite нельзя изменить CHECK: пересоздаём таблицу уведомлений с новым типом «Водитель ждёт ответа»
+    db.pragma('foreign_keys = OFF');
+    db.transaction(() => {
+      db.exec('ALTER TABLE alerts RENAME TO alerts_old');
+      db.exec(alerts.sql.replace("'no_signal')", "'no_signal','chat_unanswered')"));
+      db.exec('INSERT INTO alerts SELECT * FROM alerts_old; DROP TABLE alerts_old;');
+    })();
+    db.pragma('foreign_keys = ON');
+  }
 }

@@ -26,7 +26,7 @@ function h(tag, attrs = {}, ...children) {
 async function api(method, url, body) {
   const res = await fetch(url, {
     method,
-    headers: { 'Content-Type': 'application/json', ...(token ? { Authorization: `Bearer ${token}` } : {}) },
+    headers: { ...(body === undefined ? {} : { 'Content-Type': 'application/json' }), ...(token ? { Authorization: `Bearer ${token}` } : {}) },
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (res.status === 401 && url !== '/api/admin/login') { logout(); throw new Error('Сессия истекла'); }
@@ -79,7 +79,7 @@ document.querySelectorAll('nav button').forEach((b) => b.addEventListener('click
 function showTab(name) {
   document.querySelectorAll('nav button').forEach((b) => b.classList.toggle('active', b.dataset.tab === name));
   document.querySelectorAll('.tab').forEach((s) => s.classList.toggle('hidden', s.id !== `tab-${name}`));
-  ({ live: loadLive, settings: loadSettings, points: loadPoints, trips: loadTrips, drivers: loadDrivers, checkpoints: loadCheckpoints, alerts: loadAlerts, report: () => {} })[name]?.();
+  ({ messages: () => window.chatUi.open(), live: loadLive, settings: loadSettings, points: loadPoints, trips: loadTrips, drivers: loadDrivers, checkpoints: loadCheckpoints, alerts: loadAlerts, report: () => {} })[name]?.();
   if (name === 'points' && map) setTimeout(() => map.invalidateSize(), 0);
   if (name === 'live' && liveMap) setTimeout(() => liveMap.invalidateSize(), 0);
 }
@@ -259,6 +259,8 @@ const loadSettings = guard(async () => {
   f.trackingEnabled.checked = st.trackingEnabled;
   f.trackingIntervalMinutes.value = st.trackingIntervalMinutes;
   f.noSignalAlertMinutes.value = st.noSignalAlertMinutes;
+  f.chatWaitAlertMinutes.value = st.chatWaitAlertMinutes;
+  f.chatQuickReplies.value = st.chatQuickReplies.join('\n');
 });
 $('#settingsForm').addEventListener('submit', guard(async (e) => {
   e.preventDefault();
@@ -267,6 +269,8 @@ $('#settingsForm').addEventListener('submit', guard(async (e) => {
     trackingEnabled: f.trackingEnabled.checked,
     trackingIntervalMinutes: Number(f.trackingIntervalMinutes.value),
     noSignalAlertMinutes: Number(f.noSignalAlertMinutes.value),
+    chatWaitAlertMinutes: Number(f.chatWaitAlertMinutes.value),
+    chatQuickReplies: f.chatQuickReplies.value.split('\n').map((x) => x.trim()).filter(Boolean),
   });
   toast('Настройки сохранены');
 }));
@@ -452,14 +456,15 @@ const loadCheckpoints = guard(async () => {
 // ---------- уведомления ----------
 const loadAlerts = guard(async () => {
   const alerts = await api('GET', `/api/admin/alerts${$('#alertsAll').checked ? '?all=1' : ''}`);
-  const TYPE = { no_data: 'Нет данных', location_disabled: 'Геолокация выключена', no_signal: 'Нет связи с машиной' };
+  const TYPE = { no_data: 'Нет данных', location_disabled: 'Геолокация выключена', no_signal: 'Нет связи с машиной', chat_unanswered: 'Водитель ждёт ответа' };
   $('#alertsTable').replaceChildren(
     h('thead', {}, h('tr', {}, ...['Когда', 'Что', 'Рейс / водитель', ''].map((t) => h('th', {}, t)))),
     h('tbody', {}, alerts.length ? alerts.map((a) => h('tr', {},
       h('td', {}, bishkek(a.created_at), a.slot_at && h('div', { class: 'muted' }, `срез ${bishkek(a.slot_at)}`)),
       h('td', {}, h('b', { class: a.resolved_at ? '' : 'warn' }, TYPE[a.type]), h('div', { class: 'muted' }, a.details || ''), a.resolved_at && h('div', { class: 'muted' }, `закрыто ${bishkek(a.resolved_at)}`)),
       h('td', {}, a.trip_number || '—', h('div', { class: 'muted' }, `${a.driver_name || ''} ${a.driver_phone || ''}`)),
-      h('td', {}, !a.resolved_at && !a.acknowledged_by && h('button', { class: 'secondary', onclick: guard(async () => { await api('POST', `/api/admin/alerts/${a.id}/ack`); loadAlerts(); refreshBadge(); }) }, 'Принято'))))
+      h('td', {}, a.type === 'chat_unanswered' && h('button', { class: 'secondary', onclick: () => window.chatUi.openDriver(a.driver_id) }, 'Открыть чат'), ' ',
+        !a.resolved_at && !a.acknowledged_by && h('button', { class: 'secondary', onclick: guard(async () => { await api('POST', `/api/admin/alerts/${a.id}/ack`); loadAlerts(); refreshBadge(); }) }, 'Принято'))))
       : h('tr', {}, h('td', { colspan: 4, class: 'muted' }, 'Новых уведомлений нет'))),
   );
 });
@@ -496,6 +501,7 @@ async function start() {
   try {
     const me = await api('GET', '/api/admin/me');
     $('#whoami').textContent = me.logist.full_name;
+    window.chatUi.start(me.logist);
   } catch { return logout(); }
   $('#login').classList.add('hidden');
   $('#main').classList.remove('hidden');

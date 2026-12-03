@@ -1,5 +1,6 @@
 import Constants from 'expo-constants';
 import * as SecureStore from 'expo-secure-store';
+import { fetch as expoFetch } from 'expo/fetch';
 import type { QueuedPoint, PointResult } from './queue';
 import type { Schedule } from './slots';
 
@@ -24,7 +25,7 @@ export class ApiError extends Error {
 }
 
 async function request<T>(method: string, path: string, body?: unknown, auth = true): Promise<T> {
-  const headers: Record<string, string> = { 'Content-Type': 'application/json' };
+  const headers: Record<string, string> = body === undefined ? {} : { 'Content-Type': 'application/json' };
   if (auth) {
     const token = await getToken();
     if (!token) throw new ApiError(401, 'UNAUTHORIZED', 'Требуется вход');
@@ -59,8 +60,51 @@ export interface Me {
   plannedTrip: Trip | null;
   tracking: { enabled: boolean; intervalMinutes: number };
   schedule: Schedule & { previousSlot: string; nextSlot: string };
+  chat?: { unread: number; quickReplies: string[] };
   serverTime: string;
 }
+
+export interface ChatMessage {
+  id: number;
+  clientUuid: string;
+  /** in — от водителя, out — от логиста */
+  direction: 'in' | 'out';
+  kind: 'text' | 'voice' | 'photo' | 'video' | 'file' | 'location';
+  text: string | null;
+  durationSec: number | null;
+  location: { lat: number; lon: number } | null;
+  trip: { id: number; number: string } | null;
+  logist: { id: number; fullName: string } | null;
+  /** url — относительная ссылка с подписью; null — файл удалён по сроку хранения */
+  file: { name: string; mime: string; size: number; url: string | null } | null;
+  sentAt: string;
+  createdAt: string;
+  readAt: string | null;
+  deleted: boolean;
+}
+
+/** Часть файла чата: тело — байты, не JSON */
+async function putBytes<T>(path: string, bytes: Uint8Array<ArrayBuffer>): Promise<T> {
+  const token = await getToken();
+  if (!token) throw new ApiError(401, 'UNAUTHORIZED', 'Требуется вход');
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), 60_000);
+  try {
+    const res = await expoFetch(`${API_URL}${path}`, {
+      method: 'PUT',
+      headers: { 'Content-Type': 'application/octet-stream', Authorization: `Bearer ${token}` },
+      body: bytes,
+      signal: controller.signal,
+    });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new ApiError(res.status, data.error ?? 'HTTP', data.message ?? `Ошибка сервера ${res.status}`);
+    return data as T;
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+export type UploadState = { uploadId: string; size: number; received: number; complete: boolean };
 
 export const api = {
   login: (phone: string, password: string) =>
@@ -75,4 +119,18 @@ export const api = {
     request<{ results: PointResult[]; tracking: boolean }>('POST', '/api/driver/points', { points }),
   sendTrack: (points: QueuedPoint[]) =>
     request<{ results: PointResult[]; tracking: boolean; intervalMinutes: number }>('POST', '/api/driver/track', { points }),
+
+  // Чат с логистом
+  chat: (q: { afterId?: number; beforeId?: number } = {}) => {
+    const qs = q.afterId !== undefined ? `?afterId=${q.afterId}` : q.beforeId !== undefined ? `?beforeId=${q.beforeId}` : '';
+    return request<{ messages: ChatMessage[]; unread: number; quickReplies: string[] }>('GET', `/api/driver/chat${qs}`);
+  },
+  chatStatuses: (sinceId: number) => request<{ id: number; readAt: string | null; deleted: number }[]>('GET', `/api/driver/chat/statuses?sinceId=${sinceId}`),
+  chatRead: () => request('POST', '/api/driver/chat/read'),
+  chatSend: (m: object) => request<{ message: ChatMessage; duplicate: boolean }>('POST', '/api/driver/chat/messages', m),
+  chatStartUpload: (u: { uploadId: string; name: string; mime: string; size: number }) => request<UploadState>('POST', '/api/driver/chat/uploads', u),
+  chatPutChunk: (uploadId: string, offset: number, bytes: Uint8Array<ArrayBuffer>) => putBytes<UploadState>(`/api/driver/chat/uploads/${uploadId}?offset=${offset}`, bytes),
 };
+
+/** Полный адрес файла чата (сервер отдаёт относительную подписанную ссылку) */
+export const fileUrl = (path: string) => `${API_URL}${path}`;

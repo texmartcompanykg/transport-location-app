@@ -1,3 +1,5 @@
+import { randomBytes } from 'node:crypto';
+
 /** Все настройки берутся из переменных окружения, см. .env.example */
 const env = process.env;
 
@@ -24,6 +26,17 @@ export interface Config {
   clientNotify: { webhookUrl?: string; apiKey?: string };
   /** Токен Expo Push (необязателен) для пробуждения приложения водителя в момент среза */
   expoAccessToken?: string;
+  /** Чат водителя с логистом (ТЗ, раздел 12) */
+  chat: {
+    /** Каталог для фото, видео, голосовых и файлов */
+    filesDir: string;
+    /** Секрет для подписи ссылок на файлы. Если не задан — случайный при запуске (ссылки живут до перезапуска) */
+    fileUrlSecret: string;
+    /** Срок действия ссылки на файл, часов */
+    fileUrlHours: number;
+    /** Сколько дней хранить файлы чата; текст сообщений остаётся */
+    fileRetentionDays: number;
+  };
 }
 
 export function loadConfig(): Config {
@@ -44,5 +57,11 @@ export function loadConfig(): Config {
     },
     clientNotify: { webhookUrl: env.CLIENT_NOTIFY_WEBHOOK_URL, apiKey: env.CLIENT_NOTIFY_API_KEY },
     expoAccessToken: env.EXPO_ACCESS_TOKEN,
+    chat: {
+      filesDir: env.CHAT_FILES_DIR ?? './data/chat-files',
+      fileUrlSecret: env.CHAT_FILE_URL_SECRET || randomBytes(32).toString('hex'),
+      fileUrlHours: num(env.CHAT_FILE_URL_HOURS, 24),
+      fileRetentionDays: num(env.CHAT_FILE_RETENTION_DAYS, 365),
+    },
   };
 }

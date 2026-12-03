@@ -7,6 +7,7 @@ import { api, ApiError, getToken, type Me, type Trip } from './api';
 import { enqueuePoint, flushQueue, readQueue } from './queue';
 import { DEFAULT_SCHEDULE, dueSlot, type Schedule } from './slots';
 import { flushTrack, startTracking, stopTracking } from './tracking';
+import { flushChat } from './chat';
 
 /**
  * Один «цикл» работы в фоне. Его запускают: периодическая фоновая задача (раз в ~15 минут),
@@ -33,9 +34,12 @@ export interface LocalState {
   lastSentAt: string | null;
   lastReportedHealth: string | null;
   lastError: string | null;
+  /** Непрочитанные сообщения логиста и быстрые ответы (из /me) */
+  chatUnread: number;
+  quickReplies: string[];
 }
 
-const EMPTY: LocalState = { trip: null, plannedTrip: null, vehiclePlate: null, tracking: { enabled: true, intervalMinutes: 5 }, schedule: DEFAULT_SCHEDULE, lastCapturedSlot: null, lastSentAt: null, lastReportedHealth: null, lastError: null };
+const EMPTY: LocalState = { trip: null, plannedTrip: null, vehiclePlate: null, tracking: { enabled: true, intervalMinutes: 5 }, schedule: DEFAULT_SCHEDULE, lastCapturedSlot: null, lastSentAt: null, lastReportedHealth: null, lastError: null, chatUnread: 0, quickReplies: [] };
 
 export async function readState(): Promise<LocalState> {
   try {
@@ -74,6 +78,7 @@ export async function applyMe(me: Me): Promise<LocalState> {
     vehiclePlate: me.driver.vehiclePlate ?? null,
     tracking: me.tracking ?? EMPTY.tracking,
     schedule: { slotHoursBishkek: me.schedule.slotHoursBishkek, windowMinutes: me.schedule.windowMinutes },
+    ...(me.chat ? { chatUnread: me.chat.unread, quickReplies: me.chat.quickReplies } : {}),
   });
 }
 
@@ -143,6 +148,8 @@ async function doCycle(_reason: string): Promise<LocalState> {
     state = await patchState({ trip: null });
     await stopTracking().catch(() => {});
   }
+  // Сообщения чата, которые ждали связи (файлы докачиваются и при открытом чате)
+  await flushChat().catch(() => {});
   return state;
 }
 

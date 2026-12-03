@@ -22,6 +22,7 @@
     <header>
       <strong>RE Driver · международные рейсы</strong>
       <nav>
+        <button data-tab="messages">Сообщения <span id="chatBadge" class="badge hidden"></span></button>
         <button data-tab="live">Карта онлайн</button>
         <button data-tab="points" class="active">Точки</button>
         <button data-tab="trips">Рейсы</button>
@@ -35,6 +36,24 @@
     </header>
 
     <main>
+      <section id="tab-messages" class="tab hidden">
+        <div class="chat">
+          <aside class="chat-list">
+            <div class="chat-filters">
+              <input id="chatSearch" type="search" placeholder="ФИО, телефон, госномер, рейс" />
+              <select id="chatFilter">
+                <option value="all">Все</option>
+                <option value="unread">Непрочитанные</option>
+                <option value="mine">Мои</option>
+                <option value="in_transit">В пути</option>
+              </select>
+            </div>
+            <div id="chatDialogs"></div>
+          </aside>
+          <div id="chatPane" class="chat-pane"><p class="muted" style="padding:16px">Выберите водителя слева.</p></div>
+        </div>
+      </section>
+
       <section id="tab-live" class="tab hidden">
         <p class="hint">Положение машин по живому треку. Приложение отправляет его само, водитель ничего не нажимает. Клиенты эту карту не видят.
           Нажмите на машину, чтобы увидеть её трек за выбранный период.</p>
@@ -59,6 +78,8 @@
           <label class="inline"><input type="checkbox" name="trackingEnabled" /> Живой трек для логиста включён</label>
           <label>Интервал отправки, минут <input type="number" name="trackingIntervalMinutes" min="1" max="60" required /></label>
           <label>Уведомлять «Нет связи с машиной» через, минут <input type="number" name="noSignalAlertMinutes" min="10" max="1440" required /></label>
+          <label>Уведомлять «Водитель ждёт ответа» через, минут <input type="number" name="chatWaitAlertMinutes" min="1" max="1440" required /></label>
+          <label class="wide">Быстрые ответы водителя в чате, по одному в строке <textarea name="chatQuickReplies" rows="5"></textarea></label>
           <button type="submit">Сохранить</button>
         </form>
         <p class="hint">Новый интервал приложения водителей получат при следующей отправке. Чем меньше интервал, тем быстрее садится батарея телефона.
@@ -148,5 +169,6 @@
   <div id="toast" class="toast hidden"></div>
   <script src="https://unpkg.com/leaflet@1.9.4/dist/leaflet.js"></script>
   <script src="app.js"></script>
+  <script src="chat.js"></script>
 </body>
 </html>

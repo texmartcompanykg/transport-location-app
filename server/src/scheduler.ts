@@ -1,6 +1,7 @@
 import type { Service } from './service.js';
 import { flushOutbox, type DriverPusher, type Sender } from './integrations.js';
 import { previousSlot } from './slots.js';
+import type { Chat } from './chat.js';
 
 const MIN = 60_000;
 
@@ -20,7 +21,13 @@ export class Scheduler {
   private timer?: NodeJS.Timeout;
   private running = false;
 
-  constructor(private svc: Service, private sender: Sender, private pusher: DriverPusher, private log: (msg: string, err?: unknown) => void = () => {}) {}
+  constructor(
+    private svc: Service,
+    private sender: Sender,
+    private pusher: DriverPusher,
+    private log: (msg: string, err?: unknown) => void = () => {},
+    private chat: Chat | null = null,
+  ) {}
 
   start(intervalMs = MIN) {
     this.timer = setInterval(() => void this.tick(), intervalMs);
@@ -39,6 +46,7 @@ export class Scheduler {
       await this.wakeDrivers(now);
       this.markNoData(now);
       this.markNoSignal(now);
+      this.chat?.markUnanswered(now);
       if (this.svc.cfg.autoConfirmOnNextSlot) this.autoConfirm(now);
       await this.retryGeocoding();
       await flushOutbox(this.svc.db, this.sender, now);
@@ -141,6 +149,7 @@ export class Scheduler {
     db.prepare('DELETE FROM alerts WHERE trip_id IN (SELECT id FROM trips WHERE closed_at IS NOT NULL AND closed_at < ?)').run(cutoff);
     db.prepare('DELETE FROM outbox WHERE sent_at IS NOT NULL AND sent_at < ?').run(cutoff);
     db.prepare('DELETE FROM sessions WHERE expires_at < ?').run(now.toISOString());
+    this.chat?.retention(now);
   }
 }
 

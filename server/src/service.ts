@@ -13,9 +13,19 @@ export interface Settings {
   trackingIntervalMinutes: number;
   /** Через сколько минут без трека логист получает уведомление «Нет связи с машиной» */
   noSignalAlertMinutes: number;
+  /** Через сколько минут непрочитанное сообщение водителя даёт уведомление «Водитель ждёт ответа» */
+  chatWaitAlertMinutes: number;
+  /** Быстрые ответы водителя в чате */
+  chatQuickReplies: string[];
 }
 
-export const DEFAULT_SETTINGS: Settings = { trackingEnabled: true, trackingIntervalMinutes: 5, noSignalAlertMinutes: 60 };
+export const DEFAULT_SETTINGS: Settings = {
+  trackingEnabled: true,
+  trackingIntervalMinutes: 5,
+  noSignalAlertMinutes: 60,
+  chatWaitAlertMinutes: 15,
+  chatQuickReplies: ['Стою на границе', 'Прошёл границу', 'Поломка', 'Нужна связь, перезвоните', 'Задерживаюсь'],
+};
 
 export class AppError extends Error {
   constructor(public status: number, public code: string, message: string) {
